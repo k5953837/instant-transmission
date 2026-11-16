@@ -206,6 +206,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func startEngine() {
         guard phase == .standby || phase == .error else { return }
+        if let old = engine, !old.hasExited {
+            // 送出致命錯誤（vcam_failed 等）的引擎可能還在收尾、還握著鏡頭：先收乾淨再開新的，
+            // 否則 engine 被換掉後舊的就沒人管（結束 App 時也不會被收掉）。
+            stopEngine { self.startEngine() }
+            return
+        }
         phase = .starting
         resetRunState()
         startToken += 1
@@ -238,6 +244,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let fm = FileManager.default
         try? fm.createDirectory(at: appSupportDir, withIntermediateDirectories: true)
         try? fm.createDirectory(at: engineLogURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // MediaPipe 很吵：超過 5MB 就換成 engine.log.1（只留一份舊的），記錄檔才不會無限長大。
+        if let size = (try? fm.attributesOfItem(atPath: engineLogURL.path))?[.size] as? Int, size > 5_000_000 {
+            let old = engineLogURL.appendingPathExtension("1")
+            try? fm.removeItem(at: old)
+            try? fm.moveItem(at: engineLogURL, to: old)
+        }
         if !fm.fileExists(atPath: engineLogURL.path) { fm.createFile(atPath: engineLogURL.path, contents: nil) }
         guard let log = try? FileHandle(forWritingTo: engineLogURL) else {
             fail(short: "無法寫入記錄檔", detail: engineLogURL.path)

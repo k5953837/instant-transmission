@@ -374,7 +374,7 @@ def capture_background(cap, seconds, show, dest=DEFAULT_BG):
             left = seconds - (time.time() - t0)
             v = f.copy()
             cv2.putText(v, f"Leave the frame: {left:0.1f}s", (40, 80), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (0, 255, 255), 4)
-            cv2.imshow("Instant Transmission (preview)", v)
+            cv2.imshow(PREVIEW_WIN, v)
             cv2.waitKey(1)
     frames = []
     for _ in range(20):
@@ -390,15 +390,8 @@ def capture_background(cap, seconds, show, dest=DEFAULT_BG):
 WORKER_PIDFILE = Path("/tmp/instant_transmission_vcam.pid")
 
 
-def _parent_alive(pid: int) -> bool:
-    """pid 的父程序還活著嗎？父程序死掉後子程序會被 launchd（pid 1）收養。"""
-    import subprocess
-
-    out = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
-    try:
-        ppid = int(out)
-    except ValueError:
-        return False
+def _parent_alive(ppid: int) -> bool:
+    """父程序 ppid 還活著嗎？父程序死掉後子程序會被 launchd（pid 1）收養，ppid 變成 1。"""
     if ppid <= 1:
         return False
     try:
@@ -415,17 +408,19 @@ def _kill_stale_worker(protect_live: bool = False):
 
     protect_live=True（控制模式）：子程序的父引擎還活著 → 不殺，丟 VcamBusy；只清父程序已死的殘留。
     """
-    import os
     import signal as _sig
+    import subprocess
 
     try:
         pid = int(WORKER_PIDFILE.read_text().strip())
     except (OSError, ValueError):
         return
     try:
-        cmd = __import__("subprocess").run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
+        # 一次 ps 同時拿 ppid 與指令列
+        info = subprocess.run(["ps", "-o", "ppid=,command=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        ppid_s, _, cmd = info.partition(" ")
         if "multiprocessing" in cmd:
-            if protect_live and _parent_alive(pid):
+            if protect_live and _parent_alive(int(ppid_s)):
                 raise VcamBusy(f"虛擬鏡頭正被另一個執行中的引擎佔用（子程序 pid {pid}）")
             os.kill(pid, _sig.SIGKILL)
             print(f"🧹 清掉上次殘留的虛擬鏡頭程序 pid {pid}")
@@ -442,8 +437,6 @@ def _vcam_worker(shm_name, w, h, fps, lock, stop, status):
     from multiprocessing import shared_memory
 
     import pyvirtualcam
-
-    import os
 
     WORKER_PIDFILE.write_text(str(os.getpid()))
     shm = shared_memory.SharedMemory(name=shm_name)
@@ -493,7 +486,6 @@ class Output:
         self.buf = np.ndarray((h, w, 3), np.uint8, buffer=self.shm.buf)
         if first_frame is not None:
             self.buf[:] = first_frame
-        import queue
 
         kind, msg = "err", "虛擬鏡頭子程序沒有回應"
         for attempt in range(3):  # 偶爾子程序啟動會卡住，重試
@@ -517,6 +509,10 @@ class Output:
                 + "\n→ 系統設定 → 一般 → 登入項目與延伸功能 → 相機延伸功能，打開 OBS Virtual Camera；並確認 OBS 本身沒在開虛擬攝影機。"
             )
         print(f"🎥 虛擬鏡頭輸出中：{msg}（在 Google Meet 選這個）")
+
+    def alive(self) -> bool:
+        """沒開虛擬鏡頭（--no-virtual）視為正常；有開就看子程序還在不在。"""
+        return self.proc is None or self.proc.is_alive()
 
     def send(self, frame):
         if self.proc is not None:
@@ -552,11 +548,10 @@ class Control:
     """
 
     def __init__(self):
-        for st in (sys.stderr,):
-            try:
-                st.reconfigure(encoding="utf-8")
-            except (AttributeError, ValueError):
-                pass
+        try:
+            sys.stderr.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError):
+            pass
         self._out = os.fdopen(os.dup(1), "w", buffering=1, encoding="utf-8", errors="replace")
         os.dup2(2, 1)
         sys.stdout = sys.stderr
@@ -697,6 +692,10 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
         last_state = None
         last_ok = time.time()
         stalled = False
+
+        def charging():  # 集氣中：撐住手勢、身體發光（合成與 state 事件共用同一個判斷）
+            return progress > 0.05 and args.fx != "classic" and rebg is None
+
         if isinstance(cap, FileCamera):  # 模型載入花的時間不要吃掉影片開頭
             cap.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
             cap.t0 = None
@@ -757,9 +756,14 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
                     else:
                         rebg["frames"].append(raw)
                         if len(rebg["frames"]) >= 20:
-                            img = np.median(np.stack(rebg["frames"]), axis=0).astype(np.uint8)
-                            rebg = None
-                            if cv2.imwrite(str(bg_path), img):
+                            frames, rebg = rebg["frames"], None  # 先結束重拍：失敗也不會每幀重試、frames 越堆越多
+                            try:
+                                img = np.median(np.stack(frames), axis=0).astype(np.uint8)
+                                saved = cv2.imwrite(str(bg_path), img)
+                            except Exception as e:  # noqa: BLE001 — 一定要回 bg_saved 或 bg_save_failed，外殼倒數才不會卡住
+                                print("⚠️ 背景處理失敗：", e)
+                                saved = False
+                            if saved:
                                 bg = cv2.resize(img, (W, H))
                                 bg_use, gain_for = bg, None
                                 ctl.emit("bg_saved", path=str(bg_path))
@@ -805,7 +809,7 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
                         anim = None
                 elif gone:
                     composed = bg_use
-                elif progress > 0.05 and args.fx != "classic" and rebg is None:
+                elif charging():
                     # 集氣：撐住手勢期間身體發光（會議裡看得到）
                     mask = seg.mask(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), (W, H))
                     composed = fx.aura(frame, mask, progress, now) if args.fx == "goku" else fx_manga.charge(frame, mask, progress, n)
@@ -816,12 +820,15 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
                 composed, anim, gone = frame, None, False
 
             out.send(composed)
+            if ctl and n % 30 == 0 and not out.alive():
+                # 例如 ./run.sh 啟動時把我們的子程序當殘留清掉：不能繼續假裝「輸出中」
+                raise VcamFailed("虛擬鏡頭子程序意外結束")
             if ctl:
                 if anim is not None:
                     state = "vanishing" if anim[1] == "out" else "returning"
                 elif gone:
                     state = "gone"
-                elif progress > 0.05 and args.fx != "classic" and rebg is None:
+                elif charging():
                     state = "charging"
                 else:
                     state = "live"
@@ -862,6 +869,12 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
                         bg = cv2.resize(capture_background(cap, 5, show, bg_path), (W, H))
                         bg_use, gain_for = bg, None
     finally:
+        # 收尾期間（含 quit 指令觸發的正常收尾）不讓 SIGTERM／SIGHUP 轉成的 KeyboardInterrupt 打斷清理；
+        # 真的卡住時外殼會再送 SIGKILL。
+        import signal
+
+        for _s in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(_s, signal.SIG_IGN)
         if out is not None:
             out.close()
         if cap is not None:

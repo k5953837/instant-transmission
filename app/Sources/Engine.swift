@@ -51,7 +51,17 @@ final class Engine {
             let status = proc.terminationStatus
             DispatchQueue.main.async { self.onExit?(status) }
         }
-        try process.run()
+        do {
+            try process.run()
+        } catch {
+            // 沒啟動成功就不會有 EOF／結束回呼：把 enter 補回來，否則 Engine 釋放時 libdispatch 會因
+            // 「Group object deallocated while in use」讓外殼當掉。
+            stdoutPipe.fileHandleForReading.readabilityHandler = nil
+            process.terminationHandler = nil
+            eofGroup.leave()
+            exitGroup.leave()
+            throw error
+        }
     }
 
     private func consume(_ data: Data) {
