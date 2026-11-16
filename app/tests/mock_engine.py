@@ -6,6 +6,12 @@
   MOCK_LOG=<檔案>                             把收到的啟動參數與每個指令附加寫入
   MOCK_IGNORE_QUIT=1                         忽略 quit 指令與 SIGTERM（用來測外殼的 SIGKILL 升級路徑）
   MOCK_STEP=<秒>                              倒數每一步的秒數（預設 1.0）
+  MOCK_READY_DELAY=<秒>                       開鏡頭到送 ready 的時間（預設 0.4）
+  MOCK_FAIL_DELAY=<秒>                        MOCK_FAIL 時，啟動後等多久才送 error（預設 0；等待期間不讀 stdin）
+  MOCK_EXIT_DELAY=<秒>                        MOCK_FAIL 時，送完 error + bye 後等多久才真的結束（預設 0）
+  MOCK_FAIL_ONCE=<檔案>                       搭配 MOCK_FAIL：只有該檔案不存在時才失敗（失敗時建立它），第二次啟動就正常
+  MOCK_QUIT_DELAY=<秒>                        收到 quit 後等多久才 bye（預設 0）
+  MOCK_EMIT_ERROR=<code>                      ready 後主動送一個 error 事件（例如 bad_command，不會結束）
 """
 import json
 import os
@@ -19,6 +25,10 @@ LOG = os.environ.get("MOCK_LOG")
 STEP = float(os.environ.get("MOCK_STEP", "1.0"))
 IGNORE_QUIT = os.environ.get("MOCK_IGNORE_QUIT") == "1"
 SHUTTING_DOWN = threading.Event()
+READY_DELAY = float(os.environ.get("MOCK_READY_DELAY", "0.4"))
+FAIL_DELAY = float(os.environ.get("MOCK_FAIL_DELAY", "0"))
+EXIT_DELAY = float(os.environ.get("MOCK_EXIT_DELAY", "0"))
+QUIT_DELAY = float(os.environ.get("MOCK_QUIT_DELAY", "0"))
 
 
 def log(line):
@@ -104,7 +114,10 @@ class Mock:
             emit("fx", fx=self.fx)
         elif cmd == "quit":
             if not IGNORE_QUIT:
-                self.bye(0)
+                if QUIT_DELAY > 0:
+                    self.later(QUIT_DELAY, lambda: self.bye(0))
+                else:
+                    self.bye(0)
         else:
             emit("error", code="bad_command", msg="不認得的指令：" + cmd)
 
@@ -128,6 +141,7 @@ class Mock:
 
 def main():
     opts = parse_args(sys.argv[1:])
+    log("PID %d" % os.getpid())
     log("ARGS " + " ".join(sys.argv[1:]))
     if not opts["control"]:
         sys.stderr.write("mock_engine 只支援 --control\n")
@@ -142,22 +156,35 @@ def main():
     sys.stderr.flush()
 
     fail = os.environ.get("MOCK_FAIL")
+    once = os.environ.get("MOCK_FAIL_ONCE")
+    if fail and once:
+        if os.path.exists(once):
+            fail = None
+        else:
+            open(once, "w").close()
+    if fail:
+        time.sleep(FAIL_DELAY)
     if fail == "no_camera":
         emit("error", code="no_camera", msg="找不到有畫面的鏡頭")
         emit("bye")
+        time.sleep(EXIT_DELAY)
         os._exit(2)
     if fail in ("vcam_busy", "vcam_failed"):
         msg = "虛擬鏡頭被另一個引擎佔用" if fail == "vcam_busy" else "OBS Virtual Camera 開不起來"
         emit("error", code=fail, msg=msg)
         emit("bye")
+        time.sleep(EXIT_DELAY)
         os._exit(3)
 
-    time.sleep(0.4)  # 模擬開鏡頭的時間
+    time.sleep(READY_DELAY)  # 模擬開鏡頭的時間
     emit("ready", camera=opts["camera_name"] or "Mock 鏡頭", pid=os.getpid(),
          has_bg=mock.has_bg(), fx=mock.fx)
     emit("state", state="live")
     if not mock.has_bg():
         emit("need_bg")
+    extra = os.environ.get("MOCK_EMIT_ERROR")
+    if extra:
+        emit("error", code=extra, msg="不認得的指令：模擬的舊錯誤" if extra == "bad_command" else "模擬的錯誤")
 
     for line in sys.stdin:  # EOF 會自然結束迴圈
         mock.handle(line)

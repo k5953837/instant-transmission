@@ -2,25 +2,32 @@ import Foundation
 
 /// 一個引擎子程序。協定見 docs/PROTOCOL.md：stdin 送指令、stdout 收 `@ ` 開頭的 JSON 事件。
 /// 事件名稱放在 JSON 的 "event" 欄位（與 tests/protocol_check.py 一致）。
+///
+/// 生命週期保證：
+/// - `onExit` 在 `start` 成功之後**剛好一次**於主執行緒回呼，且一定排在該引擎所有 `onEvent` 之後。
+///   條件是「行程已結束」且「stdout 已讀到 EOF」，EOF 遲遲不來（孫程序還握著 pipe）則行程結束後 1 秒強制回報。
+/// - `start` 丟錯時不會有任何回呼。
+/// - 兩個回呼都帶著 Engine 本身，接收端用它判斷「是不是現在這一個引擎」。
+/// - 沒有 DispatchGroup：不會有 enter／leave 不成對的路徑。
 final class Engine {
     private let process = Process()
     private let stdinPipe = Pipe()
     private let stdoutPipe = Pipe()
-    private let exitGroup = DispatchGroup()
-    private let eofGroup = DispatchGroup()
     private let lock = NSLock()
+    private let timerQueue = DispatchQueue(label: "it.engine.timers")
     private var buffer = Data()
-    private var exitedFlag = false
+    private var exitStatus: Int32?   // 行程結束後才有值
+    private var eofSeen = false
+    private var exitDelivered = false
+    private var stopRequested = false
 
-    /// 使用者主動停止時為 true，結束回呼不當作錯誤處理。
-    var intentionalStop = false
     /// 都在主執行緒呼叫。
-    var onEvent: (([String: Any]) -> Void)?
-    var onExit: ((Int32) -> Void)?
+    var onEvent: ((Engine, [String: Any]) -> Void)?
+    var onExit: ((Engine, Int32) -> Void)?
 
     var hasExited: Bool {
         lock.lock(); defer { lock.unlock() }
-        return exitedFlag
+        return exitStatus != nil
     }
 
     func start(executable: URL, arguments: [String], stderrLog: FileHandle) throws {
@@ -30,39 +37,45 @@ final class Engine {
         process.standardOutput = stdoutPipe
         process.standardError = stderrLog
 
-        exitGroup.enter()
-        eofGroup.enter()
-
-        // 強參照 self 直到 EOF（EOF 時把 handler 設 nil 就解開）：若用 weak，Engine 在 EOF 前被釋放時
-        // eofGroup 永遠不會 leave，libdispatch 會因「Group object deallocated while in use」讓外殼當掉。
+        // 強參照 self：Engine 在 finishIfReady 清掉這兩個 handler 之前不會被釋放，所以不會有「還在等 EOF 時 Engine 先死」的路徑。
         stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
             if data.isEmpty {
                 handle.readabilityHandler = nil
-                self.eofGroup.leave()
+                self.lock.lock(); self.eofSeen = true; self.lock.unlock()
+                self.finishIfReady(force: false)
                 return
             }
             self.consume(data)
         }
-        process.terminationHandler = { [weak self] proc in
-            guard let self = self else { return }
-            self.lock.lock(); self.exitedFlag = true; self.lock.unlock()
-            self.exitGroup.leave()
-            // 讓 stdout 剩下的行（例如 error / bye）先處理完，再回報結束。
-            _ = self.eofGroup.wait(timeout: .now() + 1)
-            let status = proc.terminationStatus
-            DispatchQueue.main.async { self.onExit?(status) }
+        process.terminationHandler = { proc in
+            self.lock.lock(); self.exitStatus = proc.terminationStatus; self.lock.unlock()
+            // 讓 stdout 剩下的行（error／bye）先處理完再回報結束；EOF 不來就 1 秒後強制回報。
+            self.timerQueue.asyncAfter(deadline: .now() + 1) { self.finishIfReady(force: true) }
+            self.finishIfReady(force: false)
         }
         do {
             try process.run()
         } catch {
-            // 沒啟動成功就不會有 EOF／結束回呼：把 enter 補回來，否則 Engine 釋放時 libdispatch 會因
-            // 「Group object deallocated while in use」讓外殼當掉。
             stdoutPipe.fileHandleForReading.readabilityHandler = nil
             process.terminationHandler = nil
-            eofGroup.leave()
-            exitGroup.leave()
             throw error
+        }
+    }
+
+    /// 行程已結束且（EOF 已到或 force）時，回報結束，只會成功一次。
+    private func finishIfReady(force: Bool) {
+        lock.lock()
+        guard !exitDelivered, let status = exitStatus, eofSeen || force else { lock.unlock(); return }
+        exitDelivered = true
+        lock.unlock()
+        stdoutPipe.fileHandleForReading.readabilityHandler = nil
+        process.terminationHandler = nil
+        DispatchQueue.main.async {
+            let handler = self.onExit
+            self.onEvent = nil
+            self.onExit = nil
+            handler?(self, status)
         }
     }
 
@@ -79,7 +92,7 @@ final class Engine {
             guard let line = String(data: raw, encoding: .utf8), line.hasPrefix("@ ") else { continue }
             let json = Data(line.dropFirst(2).utf8)
             guard let obj = try? JSONSerialization.jsonObject(with: json) as? [String: Any] else { continue }
-            DispatchQueue.main.async { [weak self] in self?.onEvent?(obj) }
+            DispatchQueue.main.async { self.onEvent?(self, obj) }
         }
     }
 
@@ -88,17 +101,27 @@ final class Engine {
         try? stdinPipe.fileHandleForWriting.write(contentsOf: Data((command + "\n").utf8))
     }
 
-    /// 送 quit → 等 4 秒 → SIGTERM → 等 2 秒 → SIGKILL。會阻塞，請勿在需要保持回應的路徑上呼叫。
-    func terminateBlocking() {
-        intentionalStop = true
-        if hasExited { return }
+    /// 請引擎結束，不阻塞：送 quit → 4 秒後還沒結束就 SIGTERM → 再 2 秒後還沒結束就 SIGKILL。
+    /// 結束結果一律從 `onExit` 回來。重複呼叫沒有作用（只會有一組升級計時）。
+    func stop() {
+        lock.lock()
+        if stopRequested || exitStatus != nil { lock.unlock(); return }
+        stopRequested = true
+        lock.unlock()
         send("quit")
-        if exitGroup.wait(timeout: .now() + 4) == .timedOut {
-            process.terminate()
-            if exitGroup.wait(timeout: .now() + 2) == .timedOut {
-                kill(process.processIdentifier, SIGKILL)
-                _ = exitGroup.wait(timeout: .now() + 1)
+        timerQueue.asyncAfter(deadline: .now() + 4) {
+            guard !self.hasExited else { return }
+            self.process.terminate()
+            self.timerQueue.asyncAfter(deadline: .now() + 2) {
+                guard !self.hasExited else { return }
+                kill(self.process.processIdentifier, SIGKILL)
             }
         }
+    }
+
+    /// 外殼即將消失時的最後手段：立刻 SIGKILL，不等待。
+    func forceKill() {
+        guard !hasExited else { return }
+        kill(process.processIdentifier, SIGKILL)
     }
 }

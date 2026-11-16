@@ -5,7 +5,7 @@ import Carbon
 // MARK: - 設定（UserDefaults）
 
 enum Settings {
-    private static let d = UserDefaults.standard
+    private static let d = TestHooks.enabled ? UserDefaults(suiteName: TestHooks.defaultsSuite)! : UserDefaults.standard
     /// nil = 自動（MacBook → iPhone），不傳 --camera-name。
     static var cameraName: String? {
         get { d.string(forKey: "cameraName") }
@@ -66,7 +66,47 @@ final class StatusLineView: NSView {
 
 // MARK: - 狀態
 
-enum Phase { case standby, starting, running, stopping, error }
+/// 外殼的階段。**只有 `AppDelegate.transition(to:_:)` 會改它**，轉換必須在 `allowedTransitions` 裡。
+enum Phase: Equatable {
+    case standby
+    /// attempt：第幾次啟動；啟動流程中非同步的步驟（先請 OBS 結束）回來時用它確認「還是我那一次」。
+    case starting(attempt: Int)
+    case running
+    /// restart：引擎收乾淨後是否接著重新啟動（換鏡頭）。這個意圖只活在這個階段裡，離開階段（例如結束）就沒了。
+    case stopping(restart: Bool)
+    case error
+    /// App 正在結束：終點，沒有任何轉換能離開。
+    case quitting
+
+    enum Kind: Hashable { case standby, starting, running, stopping, error, quitting }
+    var kind: Kind {
+        switch self {
+        case .standby: return .standby
+        case .starting: return .starting
+        case .running: return .running
+        case .stopping: return .stopping
+        case .error: return .error
+        case .quitting: return .quitting
+        }
+    }
+    var label: String {
+        switch self {
+        case .stopping(let restart): return restart ? "stopping+restart" : "stopping"
+        default: return "\(kind)"
+        }
+    }
+}
+
+/// 允許的階段轉換表。不在表裡的轉換會被記錄（NSLog）並忽略。
+/// 不變式（transition 內另外檢查）：進入 .standby／.starting 時不得還有引擎（engine == nil）。
+private let allowedTransitions: [Phase.Kind: Set<Phase.Kind>] = [
+    .standby: [.starting, .quitting],
+    .starting: [.running, .stopping, .error, .quitting],
+    .running: [.stopping, .error, .quitting],
+    .stopping: [.standby, .starting, .quitting],
+    .error: [.starting, .stopping, .quitting],
+    .quitting: [],
+]
 
 /// 熱鍵 ⌃⌥⌘T（Carbon RegisterEventHotKey，不需要輔助使用權限）。
 private func hotKeyHandler(_: EventHandlerCallRef?, _: EventRef?, _: UnsafeMutableRawPointer?) -> OSStatus {
@@ -93,11 +133,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let quitItem = NSMenuItem()
 
     // 引擎與狀態
-    private var phase: Phase = .standby
+    private(set) var phase: Phase = .standby
+    /// 不變式：engine != nil 代表它的 onExit 還沒到。只有 engineExited 與啟動失敗的路徑會清掉它，
+    /// 所以「舊引擎的結束回呼還在路上」時 engine 仍在，不可能被換成新的。
     private var engine: Engine?
-    private var startToken = 0
-    /// App 正在結束：之後不得再啟動引擎（例如換鏡頭時 stopEngine 的 then 還沒跑完）。
-    private var terminating = false
+    private var attemptCounter = 0
     private var cameraName: String?
     private var engState = "live"
     private var countdown: Int?
@@ -105,7 +145,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var noFrames = false
     private var errorShort: String?
     private var errorDetail: String?
-    private var lastErrorMsg: String?
+    /// 這一個引擎自己送的致命錯誤訊息（目前只有 internal）；每次啟動重置。bad_command／bg_save_failed 不算。
+    private var exitReason: String?
+    /// 背景沒存成功的暫時提示；下一次重拍背景、拍成功或重新啟動時清掉。
+    private var bgHint: String?
     private var hotKeyRef: EventHotKeyRef?
     private var signalSources: [DispatchSourceSignal] = []
 
@@ -116,40 +159,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let mine = ProcessInfo.processInfo.processIdentifier
         let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
             .filter { $0.processIdentifier != mine }
-        if !others.isEmpty { NSApp.terminate(nil); return }
+        if !others.isEmpty && !TestHooks.enabled { NSApp.terminate(nil); return }
 
         buildMenu()
         installHotKey()
         installSignalHandlers()
         installDebugPopup()
+        installTestControl()
         refresh()
 
         let standby = CommandLine.arguments.dropFirst().contains("--login")
-        if !standby { startEngine() }
+        if !standby { requestStart() }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if phase == .standby { startEngine() }
+        if phase == .standby { requestStart() }
         return false
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        terminating = true
-        startToken += 1
-        guard let e = engine, !e.hasExited else { return .terminateNow }
-        phase = .stopping
-        refresh()
-        DispatchQueue.global().async {
-            e.terminateBlocking()
-            DispatchQueue.main.async { NSApp.reply(toApplicationShouldTerminate: true) }
-            // 保險：reply 若沒讓程式結束（例如卡在別的 modal 流程），引擎已收掉，直接離開。
-            DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { exit(0) }
-        }
+        if phase != .quitting { transition(to: .quitting) }
+        TestHooks.log("EVENT quit_begin")
+        guard let e = engine else { return .terminateNow }
+        // 引擎還沒回報結束：非阻塞地收掉它，engineExited 在 .quitting 時才回覆「可以結束」。
+        e.stop()
+        // 最後保險：10 秒後引擎還沒回報就直接 SIGKILL 並離開（正常路徑 quit→4s→SIGTERM→2s→SIGKILL 約 6 秒）。
+        DispatchQueue.global().asyncAfter(deadline: .now() + 10) { e.forceKill(); exit(0) }
         return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if let e = engine, !e.hasExited { e.terminateBlocking() }
+        engine?.forceKill()
     }
 
     /// SIGTERM／SIGINT → 正常結束流程。
@@ -197,6 +237,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: 引擎生命週期
 
+    /// 唯一會改 `phase` 的地方。不在 `allowedTransitions` 的轉換、或違反「standby／starting 時沒有引擎」的轉換，
+    /// 都會記錄後忽略並回傳 false。`apply` 在階段改變後、更新畫面前執行（用來同時更新該階段的顯示欄位）。
+    @discardableResult
+    private func transition(to new: Phase, _ apply: () -> Void = {}) -> Bool {
+        let from = phase
+        guard allowedTransitions[from.kind]?.contains(new.kind) == true else {
+            NSLog("lifecycle: 不允許的轉換 %@ -> %@，忽略", from.label, new.label)
+            return false
+        }
+        if (new.kind == .standby || new.kind == .starting) && engine != nil {
+            NSLog("lifecycle: 引擎還沒結束，不能進入 %@，忽略", new.label)
+            return false
+        }
+        phase = new
+        if new.kind == .standby || new.kind == .starting { resetRunState() }
+        apply()
+        refresh()
+        TestHooks.log("PHASE \(new.label) | \(statusDescription().text) | \(hintText()?.text ?? "")")
+        return true
+    }
+
     private func engineExecutable() -> (URL, [String]) {
         let env = ProcessInfo.processInfo.environment
         if let path = env["IT_ENGINE"], !path.isEmpty {
@@ -207,34 +268,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return (url, [])
     }
 
-    private func startEngine() {
-        guard !terminating, phase == .standby || phase == .error else { return }
-        if let old = engine {
-            if !old.hasExited {
-                // 送出致命錯誤（vcam_failed 等）的引擎可能還在收尾、還握著鏡頭：先收乾淨再開新的，
-                // 否則 engine 被換掉後舊的就沒人管（結束 App 時也不會被收掉）。
-                stopEngine { self.startEngine() }
-                return
-            }
-            // 已結束但結束回呼還在路上：先脫鉤，遲到的 onExit 才不會把這次啟動打成錯誤、擋掉 launchEngine。
-            engine = nil
-        }
-        phase = .starting
-        resetRunState()
-        startToken += 1
-        let token = startToken
-        refresh()
-        DispatchQueue.global().async {
-            Self.quitOBSIfRunning()
-            DispatchQueue.main.async {
-                guard self.startToken == token, self.phase == .starting else { return }
-                self.launchEngine()
-            }
+    /// 「開始」／「重新開始」。在 .error 且舊引擎還沒回報結束時，先收乾淨再開（stopping(restart:)），不會有兩個引擎。
+    private func requestStart() {
+        switch phase {
+        case .standby: beginStarting()
+        case .error:
+            if engine == nil { beginStarting() } else { beginStopping(restart: true) }
+        case .starting, .running, .stopping, .quitting: break
         }
     }
 
-    /// OBS 開著會佔住虛擬鏡頭，先請它結束（最多等 3 秒）。
+    private func beginStarting() {
+        attemptCounter += 1
+        let attempt = attemptCounter
+        guard transition(to: .starting(attempt: attempt)) else { return }
+        DispatchQueue.global().async {
+            Self.quitOBSIfRunning()
+            DispatchQueue.main.async { self.launchEngine(attempt: attempt) }
+        }
+    }
+
+    /// OBS 開著會佔住虛擬鏡頭，先請它結束（最多等 3 秒）。測試模式只記錄、不動真的 OBS。
     private static func quitOBSIfRunning() {
+        TestHooks.log("EVENT obs_quit_invoked")
+        if TestHooks.enabled { return }
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.obsproject.obs-studio")
         guard !apps.isEmpty else { return }
         apps.forEach { $0.terminate() }
@@ -242,7 +299,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         while Date() < deadline, apps.contains(where: { !$0.isTerminated }) { usleep(100_000) }
     }
 
-    private func launchEngine() {
+    private func launchEngine(attempt: Int) {
+        // 請 OBS 結束的期間使用者可能按了停止、換鏡頭或結束：只有「仍是這一次啟動」才往下。
+        guard phase == .starting(attempt: attempt), engine == nil else { return }
         let (exe, extra) = engineExecutable()
         guard FileManager.default.isExecutableFile(atPath: exe.path) else {
             fail(short: "找不到引擎", detail: "引擎不在 \(exe.path)\n請重新安裝 瞬間移動")
@@ -271,69 +330,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if Settings.preview { args.append("--preview") }
 
         let e = Engine()
-        e.onEvent = { [weak self, weak e] ev in
-            guard let self = self, let e = e, self.engine === e else { return }
-            self.handle(event: ev)
-        }
-        e.onExit = { [weak self, weak e] status in
-            guard let self = self, let e = e, self.engine === e, !e.intentionalStop else { return }
-            self.engineDied(status: status)
-        }
+        e.onEvent = { [weak self] eng, ev in self?.engineEvent(eng, ev) }
+        e.onExit = { [weak self] eng, status in self?.engineExited(eng, status: status) }
         do {
             try e.start(executable: exe, arguments: args, stderrLog: log)
-            engine = e
         } catch {
             fail(short: "無法啟動引擎", detail: error.localizedDescription)
-        }
-    }
-
-    /// 使用者停止／切換設定重啟時用。`then` 在引擎收乾淨之後於主執行緒執行。
-    private func stopEngine(then: (() -> Void)? = nil) {
-        startToken += 1
-        guard let e = engine else {
-            phase = .standby
-            resetRunState()
-            refresh()
-            then?()
             return
         }
-        e.intentionalStop = true
-        phase = .stopping
-        refresh()
-        DispatchQueue.global().async {
-            e.terminateBlocking()
-            DispatchQueue.main.async {
-                if self.engine === e { self.engine = nil }
-                self.phase = .standby
-                self.resetRunState()
-                self.refresh()
-                then?()
-            }
-        }
+        engine = e
+        exitReason = nil
+        TestHooks.log("EVENT engine_launched")
     }
 
-    private func engineDied(status: Int32) {
-        engine = nil
-        if phase != .error {
-            if let msg = lastErrorMsg {
-                errorShort = msg
-                errorDetail = "完整記錄：~/Library/Logs/瞬間移動/engine.log"
-            } else {
-                errorShort = "引擎已結束（代碼 \(status)）"
-                errorDetail = "完整記錄：~/Library/Logs/瞬間移動/engine.log"
-            }
-            phase = .error
+    /// 停止引擎。引擎收乾淨（engineExited）之後才會離開 .stopping：restart 為 true 就接著重新啟動，否則回待命。
+    private func beginStopping(restart: Bool) {
+        guard transition(to: .stopping(restart: restart)) else { return }
+        if let e = engine { e.stop() } else { finishStopping() }
+    }
+
+    /// 在 .stopping 且已沒有引擎時呼叫。
+    private func finishStopping() {
+        guard case .stopping(let restart) = phase, engine == nil else { return }
+        if restart { beginStarting() } else { transition(to: .standby) }
+    }
+
+    // MARK: 引擎回呼（唯一的檢查點：不是「現在這一個引擎」的一律丟掉）
+
+    private func engineEvent(_ e: Engine, _ ev: [String: Any]) {
+        guard e === engine else {
+            NSLog("lifecycle: 丟掉非目前引擎的事件 %@", String(describing: ev["event"]))
+            return
         }
-        countdown = nil
-        refresh()
+        handle(event: ev)
+    }
+
+    private func engineExited(_ e: Engine, status: Int32) {
+        guard e === engine else {
+            NSLog("lifecycle: 丟掉非目前引擎的結束（代碼 %d）", status)
+            return
+        }
+        engine = nil
+        switch phase {
+        case .starting, .running:
+            // 沒有先送致命錯誤就結束：原因只取這個引擎自己的致命錯誤，否則顯示結束代碼。
+            transition(to: .error) {
+                self.errorShort = self.exitReason ?? "引擎已結束（代碼 \(status)）"
+                self.errorDetail = "完整記錄：~/Library/Logs/瞬間移動/engine.log"
+                self.countdown = nil
+            }
+        case .error:
+            break  // 致命錯誤已經顯示了，引擎只是收尾結束
+        case .stopping:
+            finishStopping()
+        case .quitting:
+            NSApp.reply(toApplicationShouldTerminate: true)
+            // 保險：reply 若沒讓程式結束（例如卡在別的 modal 流程），引擎已收掉，直接離開。
+            DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { exit(0) }
+        case .standby:
+            NSLog("lifecycle: 待命中收到引擎結束，不應發生")
+        }
     }
 
     private func fail(short: String, detail: String?) {
-        engine = nil
-        errorShort = short
-        errorDetail = detail
-        phase = .error
-        refresh()
+        transition(to: .error) {
+            self.errorShort = short
+            self.errorDetail = detail
+            self.countdown = nil
+        }
     }
 
     private func resetRunState() {
@@ -344,7 +408,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         noFrames = false
         errorShort = nil
         errorDetail = nil
-        lastErrorMsg = nil
+        exitReason = nil
+        bgHint = nil
     }
 
     // MARK: 事件
@@ -353,10 +418,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let name = ev["event"] as? String else { return }
         switch name {
         case "ready":
-            guard phase == .starting else { break }  // 停止中收到遲來的 ready 不要把狀態拉回執行中
-            phase = .running
-            cameraName = ev["camera"] as? String
-            needBg = !((ev["has_bg"] as? Bool) ?? true)
+            // 只有啟動中能變執行中；停止中／結束中／錯誤中遲來的 ready 會被轉換表擋掉。
+            transition(to: .running) {
+                self.cameraName = ev["camera"] as? String
+                self.needBg = !((ev["has_bg"] as? Bool) ?? true)
+            }
         case "state":
             if let s = ev["state"] as? String { engState = s }
             noFrames = false
@@ -367,6 +433,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "bg_saved":
             countdown = nil
             needBg = false
+            bgHint = nil
         case "error":
             handleError(code: ev["code"] as? String ?? "", msg: ev["msg"] as? String ?? "")
         default:
@@ -378,36 +445,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func handleError(code: String, msg: String) {
         switch code {
         case "no_camera":
-            fatal(code, short: "找不到有畫面的鏡頭",
+            fatal(short: "找不到有畫面的鏡頭",
                   detail: "確認 iPhone 在旁邊，或到 系統設定 → 隱私權 → 相機 允許 瞬間移動")
         case "vcam_busy":
-            fatal(code, short: "虛擬鏡頭被占用",
+            fatal(short: "虛擬鏡頭被占用",
                   detail: "虛擬鏡頭正被另一個程式使用（例如終端機的 ./run.sh），先關掉它")
         case "vcam_failed":
-            fatal(code, short: "虛擬鏡頭啟動失敗",
+            fatal(short: "虛擬鏡頭啟動失敗",
                   detail: "OBS Virtual Camera 開不起來：按「重新開始」再試一次")
+        case "internal":
+            exitReason = msg  // 引擎隨後會自己結束；結束時當作原因顯示
         case "no_frames":
             noFrames = true
         case "no_bg":
             needBg = true
-        case "bad_command":
-            NSLog("engine bad_command: %@", msg)  // 外殼自己送錯指令，只留記錄，不打擾使用者（也不當成之後結束的原因）
         case "bg_save_failed":
             countdown = nil  // 倒數已結束；不清掉的話狀態會卡在「倒數 1」、重拍背景永遠停用
-            lastErrorMsg = msg
+            bgHint = "背景沒存成功：確認磁碟空間後再按「重拍背景」"
+        case "bad_command":
+            NSLog("engine bad_command: %@", msg)  // 外殼自己送錯指令，只留記錄，不打擾使用者
         default:
-            lastErrorMsg = msg
+            NSLog("engine error %@: %@", code, msg)
         }
     }
 
-    private func fatal(_ code: String, short: String, detail: String) {
-        // 停止中（使用者按停止／換鏡頭重啟／結束 App）收到的致命錯誤不要把狀態翻成錯誤：
-        // 否則停止還沒完成就出現可按的「重新開始」，stopEngine 收尾時又被蓋回待命。
-        guard phase == .starting || phase == .running else { return }
-        errorShort = short
-        errorDetail = detail
-        phase = .error
-        countdown = nil
+    /// 致命錯誤：只有啟動中／執行中能轉成錯誤；停止中收到的由轉換表擋掉（不會冒出可按的「重新開始」）。
+    private func fatal(short: String, detail: String) {
+        transition(to: .error) {
+            self.errorShort = short
+            self.errorDetail = detail
+            self.countdown = nil
+        }
     }
 
     // MARK: 動作
@@ -415,7 +483,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// toggle／rebg 只在執行中送；fx／preview 這類設定在啟動中也要送（引擎會先排在 stdin，ready 後套用），
     /// 否則啟動中改的設定只寫進 UserDefaults，引擎卻沿用啟動參數。
     private func send(_ cmd: String, allowStarting: Bool = false) {
-        guard phase == .running || (allowStarting && phase == .starting) else { return }
+        guard phase == .running || (allowStarting && phase.kind == .starting) else { return }
         engine?.send(cmd)
     }
 
@@ -423,21 +491,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func startStopAction() {
         switch phase {
-        case .standby, .error: startEngine()
-        case .starting, .running: stopEngine()
-        case .stopping: break
+        case .standby, .error: requestStart()
+        case .starting, .running: beginStopping(restart: false)
+        case .stopping, .quitting: break
         }
     }
     @objc private func toggleAction() { toggleVanish() }
-    @objc private func rebgAction() { send("rebg") }
+    @objc private func rebgAction() {
+        guard phase == .running else { return }
+        bgHint = nil
+        send("rebg")
+        refresh()
+    }
 
     @objc private func pickCamera(_ sender: NSMenuItem) {
         let name = sender.representedObject as? String
         let chosen = (name?.isEmpty ?? true) ? nil : name
         guard chosen != Settings.cameraName else { return }
         Settings.cameraName = chosen
-        if phase == .starting || phase == .running {
-            stopEngine { self.startEngine() }
+        switch phase {
+        case .starting, .running: beginStopping(restart: true)
+        default: break  // 已在停止中（含 restart 意圖）時，新的鏡頭設定會在下一次啟動讀到
         }
     }
 
@@ -470,6 +544,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         refresh()
+    }
+
+    // MARK: 測試控制通道（只有 IT_TEST_CONTROL 有設時才啟用，見 TestHooks.swift）
+
+    private func installTestControl() {
+        TestHooks.startControlReader { [weak self] line in self?.runTestCommand(line) }
+    }
+
+    /// 與選單項目呼叫同一批動作方法；只有 start／stop 多一層階段判斷（因為選單的「開始／停止」是同一顆按鈕）。
+    private func runTestCommand(_ line: String) {
+        let parts = line.split(separator: " ", maxSplits: 1).map(String.init)
+        let arg = parts.count > 1 ? parts[1] : ""
+        switch parts.first {
+        case "start": if phase == .standby || phase == .error { startStopAction() }
+        case "stop": if phase.kind == .starting || phase == .running { startStopAction() }
+        case "toggle": toggleAction()
+        case "camera":
+            let item = NSMenuItem()
+            item.representedObject = arg == "auto" ? "" : arg
+            pickCamera(item)
+        case "quit": quitAction()
+        default: NSLog("test: 不認得的控制指令 %@", line)
+        }
     }
 
     @objc private func quitAction() { NSApp.terminate(nil) }
@@ -581,6 +678,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .standby: return ("待命中", .systemGray)
         case .starting: return ("啟動中…", .systemYellow)
         case .stopping: return ("停止中…", .systemYellow)
+        case .quitting: return ("結束中…", .systemYellow)
         case .error: return ("錯誤：\(errorShort ?? "未知")", .systemRed)
         case .running:
             if let n = countdown { return ("倒數 \(n)…（請離開畫面）", .systemOrange) }
@@ -594,22 +692,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// 提示行內容；action 為 true 表示點它等於「重拍背景」。
+    private func hintText() -> (text: String, action: Bool)? {
+        if phase == .error, let d = errorDetail { return (d, false) }
+        if phase == .running, let h = bgHint { return (h, true) }
+        if phase == .running, needBg { return ("尚未拍背景：點「重拍背景」，倒數時離開畫面", true) }
+        return nil
+    }
+
     private func refresh() {
         // 第一行狀態
         let (text, color) = statusDescription()
         statusLine.title = text  // 給輔助使用（AX）讀；畫面由 statusView 負責
         statusView.set(text: text, dotImage: Self.dot(color))
 
-        // 提示行：需要拍背景、或錯誤的下一步
-        var hint: String?
-        var hintAction = false
-        if phase == .error, let d = errorDetail {
-            hint = d
-        } else if phase == .running, needBg {
-            hint = "尚未拍背景：點「重拍背景」，倒數時離開畫面"
-            hintAction = true
-        }
-        if let hint = hint {
+        // 提示行：需要拍背景、背景沒存成功、或錯誤的下一步
+        if let (hint, hintAction) = hintText() {
             hintLine.isHidden = false
             hintLine.isEnabled = hintAction
             hintLine.action = hintAction ? #selector(rebgAction) : nil
@@ -627,7 +725,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch phase {
         case .standby: startStopItem.title = "開始"; startStopItem.isEnabled = true
         case .starting, .running: startStopItem.title = "停止"; startStopItem.isEnabled = true
-        case .stopping: startStopItem.title = "停止"; startStopItem.isEnabled = false
+        case .stopping, .quitting: startStopItem.title = "停止"; startStopItem.isEnabled = false
         case .error: startStopItem.title = "重新開始"; startStopItem.isEnabled = true
         }
         // 消失／出現
@@ -648,7 +746,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let symbol: String
         var title = ""
         switch phase {
-        case .standby, .starting, .stopping:
+        case .standby, .starting, .stopping, .quitting:
             symbol = "hand.point.up.left"
         case .error:
             symbol = "exclamationmark.triangle"
