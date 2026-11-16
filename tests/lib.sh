@@ -52,3 +52,9 @@ waitlog_cmd() {
   done
   return 1
 }
+
+# count_lines [-E] <pattern> <file>：file 裡符合 pattern 的行數（沒有檔案或沒有符合都印 0）
+count_lines() { local n opt=--; [[ $1 == -E ]] && { opt=-E; shift; }; n=$(command grep -c $opt "$1" "$2" 2>/dev/null); echo ${n:-0}; }
+
+# bundle_pids <執行檔路徑前綴>：命令列含該路徑的行程 pid（pgrep -f 比對整條命令列，含 multiprocessing 子程序）
+bundle_pids() { pgrep -f -- "$1" 2>/dev/null || true; }

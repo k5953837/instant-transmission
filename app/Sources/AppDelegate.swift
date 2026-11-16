@@ -5,7 +5,7 @@ import Carbon
 // MARK: - 設定（UserDefaults）
 
 enum Settings {
-    private static let d = TestHooks.enabled ? UserDefaults(suiteName: TestHooks.defaultsSuite)! : UserDefaults.standard
+    private static let d = TestHooks.isolated ? UserDefaults(suiteName: TestHooks.defaultsSuite)! : UserDefaults.standard
     /// nil = 自動（MacBook → iPhone），不傳 --camera-name。
     static var cameraName: String? {
         get { d.string(forKey: "cameraName") }
@@ -31,7 +31,8 @@ var loginAgentURL: URL {
         .appendingPathComponent("Library/LaunchAgents/\(loginAgentLabel).plist")
 }
 var appSupportDir: URL {
-    FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/瞬間移動")
+    if let p = TestHooks.dataDirOverride { return URL(fileURLWithPath: p, isDirectory: true) }  // 測試用，見 TestHooks
+    return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/瞬間移動")
 }
 var engineLogURL: URL {
     FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/瞬間移動/engine.log")
@@ -246,14 +247,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return true
     }
 
-    private func engineExecutable() -> (URL, [String]) {
-        let env = ProcessInfo.processInfo.environment
-        if let path = env["IT_ENGINE"], !path.isEmpty {
-            let extra = (env["IT_ENGINE_ARGS"] ?? "").split(separator: " ").map(String.init)
-            return (URL(fileURLWithPath: path), extra)
+    /// 回傳 (執行檔, 放在標準引擎參數前面的參數, 放在後面的參數)，測試用環境變數見 TestHooks：
+    /// 設了 IT_ENGINE 時 IT_ENGINE_ARGS 是直譯器參數（前面）；沒設時是附加給內建引擎的參數（後面）。
+    private func engineExecutable() -> (URL, [String], [String]) {
+        let testArgs = TestHooks.engineArgs
+        if let path = TestHooks.engineOverride {
+            return (URL(fileURLWithPath: path), testArgs, [])
         }
         let url = (Bundle.main.resourceURL ?? URL(fileURLWithPath: "/")).appendingPathComponent("engine/engine")
-        return (url, [])
+        return (url, [], testArgs)
     }
 
     /// 「開始」／「重新開始」。在 .error 且舊引擎還沒回報結束時，先收乾淨再開（stopping(restart:)），不會有兩個引擎。
@@ -290,7 +292,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func launchEngine(attempt: Int) {
         // 請 OBS 結束的期間使用者可能按了停止、換鏡頭或結束：只有「仍是這一次啟動」才往下。
         guard phase == .starting(attempt: attempt), engine == nil else { return }
-        let (exe, extra) = engineExecutable()
+        let (exe, prefixArgs, suffixArgs) = engineExecutable()
         guard FileManager.default.isExecutableFile(atPath: exe.path) else {
             fail(short: "找不到引擎", detail: "引擎不在 \(exe.path)\n請重新安裝 瞬間移動")
             return
@@ -311,11 +313,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         _ = try? log.seekToEnd()
 
-        // IT_ENGINE_ARGS 放最前面：測試時它是 `-u script.py` 這類直譯器參數，必須在引擎參數之前。
-        var args = extra + ["--control", "--data-dir", appSupportDir.path + "/"]
+        // 設了 IT_ENGINE 時 IT_ENGINE_ARGS 放最前面：它是 `-u script.py` 這類直譯器參數，必須在引擎參數之前；
+        // 沒設時（內建引擎）它放最後面，讓測試參數（--video-file 等）接在前面的標準參數之後。
+        var args = prefixArgs + ["--control", "--data-dir", appSupportDir.path + "/"]
         if let cam = Settings.cameraName { args += ["--camera-name", cam] }
         args += ["--fx", Settings.fx]
         if Settings.preview { args.append("--preview") }
+        args += suffixArgs
 
         let e = Engine()
         e.onEvent = { [weak self] eng, ev in self?.engineEvent(eng, ev) }
@@ -410,7 +414,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             return  // transition 已經 refresh
         case "state":
-            if let s = ev["state"] as? String { engState = s }
+            if let s = ev["state"] as? String { engState = s; TestHooks.log("EVENT state \(s)") }
             noFrames = false
         case "need_bg":
             needBg = true
@@ -438,8 +442,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             fail(short: "虛擬鏡頭被占用",
                  detail: "虛擬鏡頭正被另一個程式使用（例如終端機的 ./run.sh），先關掉它")
         case "vcam_failed":
-            fail(short: "虛擬鏡頭啟動失敗",
-                 detail: "OBS Virtual Camera 開不起來：按「重新開始」再試一次")
+            if phase == .running {
+                // 執行到一半才失敗：引擎自己的 msg 說得最準（例如子程序意外結束），多半是別的程式搶走了虛擬鏡頭。
+                fail(short: msg.isEmpty ? "虛擬鏡頭意外結束" : msg,
+                     detail: "可能有另一個程式（例如終端機的 ./run.sh）搶走虛擬鏡頭；關掉它後按「重新開始」")
+            } else {
+                fail(short: "虛擬鏡頭啟動失敗",
+                     detail: "OBS Virtual Camera 開不起來：按「重新開始」再試一次")
+            }
         case "internal":
             exitReason = msg  // 引擎隨後會自己結束；結束時當作原因顯示
         case "no_frames":
@@ -488,6 +498,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func pickCamera(_ sender: NSMenuItem) {
         let name = sender.representedObject as? String
         let chosen = (name?.isEmpty ?? true) ? nil : name
+        if phase == .error {
+            // 引擎已經沒了（例如 no_camera）：選鏡頭就是要用它再試，即使選的跟目前設定相同（自動）也要重啟。
+            Settings.cameraName = chosen
+            requestStart()
+            return
+        }
         guard chosen != Settings.cameraName else { return }
         Settings.cameraName = chosen
         switch phase {

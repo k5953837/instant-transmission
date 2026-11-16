@@ -101,7 +101,7 @@ end_case() { # 收掉這個案例殘留的外殼與引擎，清掉 MOCK_* 設定
     pkill -9 -f -- "--tag $TAG" 2>/dev/null
     exec 9>&-
     unset MOCK_FAIL MOCK_FAIL_ONCE MOCK_FAIL_DELAY MOCK_EXIT_DELAY MOCK_READY_DELAY MOCK_QUIT_DELAY \
-          MOCK_IGNORE_QUIT MOCK_EMIT_ERROR MOCK_LOG
+          MOCK_IGNORE_QUIT MOCK_EMIT_ERROR MOCK_RUN_FAIL MOCK_LOG
 }
 
 # ---------- 案例 ----------
@@ -216,7 +216,66 @@ case_g() { # 結構：phase 只在 transition(to:) 一處被賦值
     check "g phase 只在一處賦值（transition）" "目前 $n 處" [ "$n" = 1 ]
 }
 
-case_a; case_b; case_c; case_d; case_e; case_f; case_g
+case_h() { # 執行中收到 vcam_failed：顯示引擎自己的 msg 與「另一個程式搶走」的下一步，不是啟動失敗的文字
+    new_case h; export MOCK_RUN_FAIL=vcam_failed
+    launch_shell
+    wait_phase running 8 || fail "h 前置：沒進入執行中" "$(status_last)"
+    wait_phase error 8 || fail "h 前置：沒進入錯誤" "$(status_last)"
+    local last ok=0
+    last=$(status_last)
+    [[ "$last" == *虛擬鏡頭子程序意外結束* && "$last" == *另一個程式* && "$last" == *重新開始* \
+        && "$last" != *"OBS Virtual Camera 開不起來"* ]] && ok=1
+    check "h 執行中 vcam_failed：顯示引擎 msg 與搶走虛擬鏡頭的下一步" "$last" [ "$ok" = 1 ]
+    end_case
+}
+
+case_i() { # 錯誤（引擎已消失）時選鏡頭：要用新鏡頭重啟引擎，即使選的是跟目前設定相同的「自動」
+    new_case i; export MOCK_FAIL=no_camera MOCK_FAIL_ONCE="$CASE_DIR/failed-once"
+    launch_shell
+    wait_phase error 5 || fail "i 前置：沒進入錯誤" "$(status_last)"
+    ctl "camera auto"
+    local ok=0
+    if wait_phase running 12; then
+        sleep 1
+        [[ "$(phase)" == running && "$(engines)" == 1 && "$(count_lines '^ARGS ' "$MOCK_LOG")" == 2 ]] && ok=1
+    fi
+    check "i 錯誤時選鏡頭（自動）：引擎重啟並進入執行中" \
+        "最後=$(status_last) 引擎數=$(engines) 啟動次數=$(count_lines '^ARGS ' "$MOCK_LOG")" [ "$ok" = 1 ]
+    end_case
+
+    new_case i2; export MOCK_FAIL=no_camera MOCK_FAIL_ONCE="$CASE_DIR/failed-once"
+    launch_shell
+    wait_phase error 5 || fail "i2 前置：沒進入錯誤" "$(status_last)"
+    ctl "camera Foo"
+    ok=0
+    if wait_phase running 12; then
+        grep -q -- '--camera-name Foo' "$MOCK_LOG" && ok=1
+    fi
+    check "i2 錯誤時選指定鏡頭：重啟的引擎帶 --camera-name Foo" "最後=$(status_last)" [ "$ok" = 1 ]
+    end_case
+}
+
+case_j() { # IT_DATA_DIR 覆蓋資料夾；IT_ENGINE_ARGS 在沒設 IT_ENGINE 時也要生效（接在標準參數後面）
+    new_case j
+    local fake="$CASE_DIR/fake-app"
+    mkdir -p "$fake/Contents/MacOS" "$fake/Contents/Resources/engine"
+    cp "$APP/Contents/Info.plist" "$fake/Contents/"
+    cp "$BIN" "$fake/Contents/MacOS/"
+    cp "$MOCK" "$fake/Contents/Resources/engine/mock.py"
+    printf '#!/usr/bin/python3\nimport os,sys\nos.execv("/usr/bin/python3",["python3","-u",os.path.join(os.path.dirname(__file__),"mock.py")]+sys.argv[1:])\n' > "$fake/Contents/Resources/engine/engine"
+    chmod +x "$fake/Contents/Resources/engine/engine"
+    IT_TEST_CONTROL="$FIFO" IT_TEST_STATUS="$STATUS" IT_DATA_DIR="$CASE_DIR/data" IT_ENGINE_ARGS="--tag $TAG --marker-x" \
+        "$fake/Contents/MacOS/瞬間移動" >"$CASE_DIR/shell.out" 2>&1 &
+    SHELL_PID=$!
+    wait_phase running 8 || fail "j 前置：沒進入執行中" "$(status_last)"
+    local args ok=0
+    args=$(grep '^ARGS ' "$MOCK_LOG" | tail -1)
+    [[ "$args" == *"--data-dir $CASE_DIR/data/"* && "$args" == *"--fx manga --tag $TAG --marker-x" ]] && ok=1
+    check "j IT_DATA_DIR 生效、IT_ENGINE_ARGS 接在標準參數後（內建引擎）" "$args" [ "$ok" = 1 ]
+    end_case
+}
+
+case_a; case_b; case_c; case_d; case_e; case_f; case_g; case_h; case_i; case_j
 
 echo "----"
 if ((FAILS == 0)); then echo "ALL PASS"; else echo "$FAILS FAIL"; fi

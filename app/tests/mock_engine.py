@@ -11,6 +11,7 @@
   MOCK_EXIT_DELAY=<秒>                        MOCK_FAIL 時，送完 error + bye 後等多久才真的結束（預設 0）
   MOCK_FAIL_ONCE=<檔案>                       搭配 MOCK_FAIL：只有該檔案不存在時才失敗（失敗時建立它），第二次啟動就正常
   MOCK_QUIT_DELAY=<秒>                        收到 quit 後等多久才 bye（預設 0）
+  MOCK_RUN_FAIL=vcam_failed                  ready 之後（約 0.6 秒）才送該 error（msg 同引擎真實的「虛擬鏡頭子程序意外結束」）+ bye，結束代碼 3
   MOCK_EMIT_ERROR=<code>                      ready 後主動送一個 error 事件（例如 bad_command，不會結束）
 """
 import argparse
@@ -174,6 +175,13 @@ def main():
     emit("state", state="live")
     if not mock.has_bg():
         emit("need_bg")
+    run_fail = os.environ.get("MOCK_RUN_FAIL")
+    if run_fail:
+        def die():
+            emit("error", code=run_fail, msg="虛擬鏡頭子程序意外結束")
+            emit("bye")
+            os._exit(3)
+        mock.later(0.6, die)
     extra = os.environ.get("MOCK_EMIT_ERROR")
     if extra:
         emit("error", code=extra, msg="不認得的指令：模擬的舊錯誤" if extra == "bad_command" else "模擬的錯誤")

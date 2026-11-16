@@ -17,6 +17,7 @@ mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources"
   "$APP_DIR"/Sources/*.swift \
   -o "$BUNDLE/Contents/MacOS/$NAME"
 
+/usr/bin/swift "$APP_DIR/make_icon.swift" "$BUNDLE/Contents/Resources/AppIcon.icns"
 cp "$APP_DIR/Info.plist" "$BUNDLE/Contents/Info.plist"
 plutil -lint "$BUNDLE/Contents/Info.plist" >/dev/null
 
