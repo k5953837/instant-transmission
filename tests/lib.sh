@@ -40,6 +40,7 @@ import fcntl,os,sys
 fd=os.open('/tmp/instant_transmission_vcam.lock',os.O_RDWR|os.O_CREAT,0o644)
 try: fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
 except OSError: sys.exit(0)
+fcntl.flock(fd,fcntl.LOCK_UN); os.close(fd)  # 立刻放掉：別等直譯器收尾，免得撞上正在啟動的引擎（它們用 LOCK_NB 不重試）
 sys.exit(1)"
 }
 

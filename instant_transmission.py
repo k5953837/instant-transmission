@@ -504,7 +504,10 @@ class Output:
 
     def close(self):
         if self.proc is not None:
-            self.stop.set()
+            # Event.set() 要拿 Event 內部的跨程序鎖，子程序每幀 stop.is_set() 也會拿；子程序若在握著它時被
+            # kill -9（vcam_failed 的情境），set() 會永遠卡住、送不出 vcam_failed／bye。子程序已死就不必通知。
+            if self.proc.is_alive():
+                self.stop.set()
             self.proc.join(timeout=3)
             if self.proc.is_alive():
                 self.proc.kill()

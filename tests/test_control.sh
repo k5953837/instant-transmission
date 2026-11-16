@@ -124,6 +124,9 @@ exec 3>&-; kill -9 $E 2>/dev/null; PIDS=()
 echo "== 殘留檢查 =="
 sleep 1
 LEFT=$(pgrep -fl '^[^ ]*ython.*(instant_transmission\.py|multiprocessing\.(spawn|resource_tracker))')
+# ENGINE 是凍結版時，它本身與 spawn 出來的子程序命令列都是該執行檔，上面的 python 樣式抓不到
+EXE=(${=ENGINE}); EXE=$EXE[1]   # 先成陣列再取第一個字（單字時 ${${=ENGINE}[1]} 會取到第一個字元）
+[[ $EXE != *python* ]] && LEFT+=$(pgrep -fl -- "${EXE#./}")
 if [[ -n "$LEFT" ]]; then fail "有殘留程序：$LEFT"; else ok "沒有殘留的引擎程序"; fi
 
 if [[ $FAILS -eq 0 ]]; then echo "CONTROL E2E PASS"; else echo "CONTROL E2E FAIL ($FAILS)"; exit 1; fi

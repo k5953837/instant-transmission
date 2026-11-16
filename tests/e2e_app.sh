@@ -28,8 +28,10 @@ app_pids() { bundle_pids "$APP_BIN"; }
 engine_pids() { bundle_pids "$ENGINE_PATH"; }
 now() { perl -MTime::HiRes=time -e 'printf "%.1f", time'; }
 
+OWNED=0   # 事前檢查通過後才設 1：檢查沒過（使用者自己的 App／引擎在跑）時，清理絕不能去結束它們
 cleanup() {
   local p i
+  ((OWNED)) || { rm -rf "$TMP"; return; }
   if [[ -n "$(app_pids)" ]]; then
     osascript -e 'tell application id "local.instant-transmission" to quit' >/dev/null 2>&1
     for i in {1..80}; do [[ -z "$(app_pids)" ]] && break; sleep 0.1; done
@@ -49,7 +51,12 @@ trap 'exit 130' INT TERM   # 被中斷時也要走 EXIT 的清理
 [[ -z "$(app_pids)" ]] || { echo "$APP 已經在執行，先結束它再測"; exit 2; }
 [[ -z "$(engine_pids)" ]] || { echo "已有包內引擎行程在跑，先處理再測"; exit 2; }
 vcam_locked && { echo "OBS Virtual Camera 正被別的程式使用，先關掉再測"; exit 2; }
+OWNED=1
+# IT_DATA_DIR 讓外殼改用測試的 UserDefaults 網域：清掉之前（例如中斷的 lifecycle_test）留下的鏡頭／特效／預覽設定
+defaults delete local.instant-transmission.test 2>/dev/null
 mkdir -p "$DATA"
+# IT_ENGINE_ARGS 以空白切開：影片路徑含空白會被拆壞，改用暫存資料夾裡的無空白連結
+ln -s "$REEL" "$TMP/reel.mp4"
 mkbg "$DATA/background.png" ${=E2E_PLATE_BGR:-40 170 40}
 LOG_OFFSET=$(stat -f %z "$REAL_LOG" 2>/dev/null || echo 0)
 
@@ -58,7 +65,7 @@ launch_app() { # 用 LaunchServices 開（與使用者雙擊相同）；$STATUS 
   STATUS="$TMP/status-$1"
   : > "$STATUS"
   open -n --env "IT_DATA_DIR=$DATA" --env "IT_TEST_STATUS=$STATUS" \
-       --env "IT_ENGINE_ARGS=--video-file $REEL --crop $CROP --hold 0.4" "$APP"
+       --env "IT_ENGINE_ARGS=--video-file $TMP/reel.mp4 --crop $CROP --hold 0.4" "$APP"
 }
 wait_running() { waitlog "^PHASE running" "$STATUS" ${1:-120}; }   # 每 0.25 秒一次
 # charging（集氣中，手勢進度的閃動）不算狀態切換：它會在 live／gone 之間隨手勢進度冒出來
@@ -181,7 +188,7 @@ case_c() {
   local attempt base ok=0 why="" tried=""
   SCREEN_LOCKED=""; screen_locked && SCREEN_LOCKED=1
   for attempt in 1 2 3; do
-    tried="$tried [第 $attempt 次：$why]"
+    ((attempt > 1)) && tried="$tried [第 $((attempt - 1)) 次：$why]"
     base=$(state_count returning)
     if ! wait_count returning $base 45; then why="等不到影片手勢的『回來』（安靜時段）"; continue; fi
     wait_last live 20 || { why="回來後沒有回到 live"; continue; }
@@ -211,7 +218,7 @@ case_d() {
   local ok=0 t0
   t0=$(now)
   wait_cond 8 no_app && wait_cond 8 no_engine && wait_cond 8 lock_free && ok=1
-  ((ok)) && pass "d 選單「結束」：App 與包內引擎都消失、虛擬鏡頭鎖釋放（約 $(printf %.1f $(( $(now) - t0 )))s，上限 8s）" \
+  ((ok)) && pass "d 選單「結束」：App 與包內引擎都消失、虛擬鏡頭鎖釋放（約 $(printf %.1f $(( $(now) - t0 )))s，每項上限 8s）" \
          || fail "d 選單「結束」" "App=$(app_pids | tr '\n' ' ') 引擎=$(engine_pids | tr '\n' ' ') 鎖=$(vcam_locked && echo 持有 || echo 空閒)"
 }
 

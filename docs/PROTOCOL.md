@@ -50,7 +50,7 @@ engine --control --data-dir <DIR> [--camera-name <名稱片段>] [--fx manga|gok
 | `no_camera` | 找不到任何有畫面的鏡頭（含沒有相機權限） | 送 `bye`，exit 2 |
 | `no_frames` | 執行中鏡頭超過 5 秒沒畫面 | 繼續等，恢復後回到 `state` |
 | `vcam_busy` | 已有另一個仍在執行的引擎佔用虛擬鏡頭（例如 `./run.sh`）——**不得**殺掉它 | 送 `bye`，exit 3 |
-| `vcam_failed` | OBS Virtual Camera 開不起來 | 送 `bye`，exit 3 |
+| `vcam_failed` | OBS Virtual Camera 開不起來；或 `ready` 之後虛擬鏡頭子程序意外結束（約 0.5 秒內偵測） | 送 `bye`，exit 3 |
 | `no_bg` | 還沒拍背景就 `toggle` | 繼續 |
 | `bad_command` | 不認得的指令 | 繼續 |
 | `bg_save_failed` | 背景圖寫不進 data-dir | 繼續（沿用舊背景） |
