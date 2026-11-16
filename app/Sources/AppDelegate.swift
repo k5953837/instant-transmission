@@ -498,16 +498,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func pickCamera(_ sender: NSMenuItem) {
         let name = sender.representedObject as? String
         let chosen = (name?.isEmpty ?? true) ? nil : name
-        if phase == .error {
-            // 引擎已經沒了（例如 no_camera）：選鏡頭就是要用它再試，即使選的跟目前設定相同（自動）也要重啟。
-            Settings.cameraName = chosen
-            requestStart()
-            return
-        }
-        guard chosen != Settings.cameraName else { return }
+        // 引擎已經沒了（.error，例如 no_camera）：選鏡頭就是要用它再試，即使選的跟目前設定相同（自動）也要重啟。
+        guard phase == .error || chosen != Settings.cameraName else { return }
         Settings.cameraName = chosen
         switch phase {
         case .starting, .running: beginStopping(restart: true)
+        case .error: requestStart()
         default: break  // 已在停止中（含 restart 意圖）時，新的鏡頭設定會在下一次啟動讀到
         }
     }

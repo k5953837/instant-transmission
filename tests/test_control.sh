@@ -13,9 +13,7 @@ TMP=$(mktemp -d)
 PIDS=()
 cleanup() { for p in $PIDS; do kill -9 $p 2>/dev/null; done; exec 3>&- 2>/dev/null; rm -rf $TMP; }
 trap cleanup EXIT
-FAILS=0
-fail() { echo "FAIL  $1"; FAILS=$((FAILS+1)); }
-ok() { echo "PASS  $1"; }
+dead() { ! kill -0 $1 2>/dev/null; }   # dead <pid>：行程已不在
 
 # --hold 999：影片裡本來就有手勢，關掉自動偵測，狀態才不會被影片自己觸發；切換一律用 toggle 指令
 ENGINE=${ENGINE:-.venv/bin/python -u instant_transmission.py}
@@ -43,17 +41,17 @@ if waitlog '"ready"' $TMP/ev.log 240; then
   sleep 1; echo toggle >&3
   if waitlog '"gone"' $TMP/ev.log 40; then
     sleep 0.5; grab $TMP/gone.jpg
-    is_green $TMP/gone.jpg && ok "toggle 後讀回是綠色背景" || fail "toggle 後讀回不是綠色"
+    is_green $TMP/gone.jpg && pass "toggle 後讀回是綠色背景" || fail "toggle 後讀回不是綠色"
   else fail "沒等到 state gone"; fi
   echo rebg >&3
   if waitlog '"n": 4' $TMP/ev.log 60 || waitlog '"n":4' $TMP/ev.log 5; then
     grab $TMP/live.jpg
-    is_green $TMP/live.jpg && fail "rebg 倒數期間讀回仍是綠色（虛擬鏡頭沒送即時畫面）" || ok "rebg 倒數期間讀回是即時畫面（非綠色）"
+    is_green $TMP/live.jpg && fail "rebg 倒數期間讀回仍是綠色（虛擬鏡頭沒送即時畫面）" || pass "rebg 倒數期間讀回是即時畫面（非綠色）"
   else fail "沒等到 countdown 4"; fi
   waitlog bg_saved $TMP/ev.log 120 || fail "沒等到 bg_saved"
   echo quit >&3; exec 3>&-
-  wait $E; [[ $? -eq 0 ]] && ok "quit → exit 0" || fail "quit 後 exit code 非 0"
-  leaked_sem $TMP/err.log && fail "quit 後 stderr 有 leaked semaphore 警告" || ok "quit 後沒有 leaked semaphore 警告"
+  wait $E; [[ $? -eq 0 ]] && pass "quit → exit 0" || fail "quit 後 exit code 非 0"
+  leaked_sem $TMP/err.log && fail "quit 後 stderr 有 leaked semaphore 警告" || pass "quit 後沒有 leaked semaphore 警告"
 else
   fail "引擎沒有 ready"; exec 3>&-
 fi
@@ -66,17 +64,17 @@ ${=ENGINE} --video-file $REEL --crop $CROP --no-preview --hold 999 </dev/null >$
 F=$!; PIDS+=($F)
 # 不能等 first.log 出現「虛擬鏡頭輸出中」：凍結版沒有 -u，stdout 導到檔案是區塊緩衝，那行要到結束才寫出；
 # 改看虛擬鏡頭子程序的 flock（vcam_locked），再多等一下讓它開完 OBS Virtual Camera。
-if waitlog_cmd vcam_locked 240 && sleep 2; then
+if poll 240 0.25 vcam_locked && sleep 2; then
   ${=$(engine $D5)} </dev/null >$TMP/busy.log 2>/dev/null; RC=$?
-  [[ $RC -eq 3 ]] && ok "第二個引擎 exit 3" || fail "第二個引擎 exit $RC（預期 3）"
-  command grep -q '"vcam_busy"' $TMP/busy.log && ok "送出 error vcam_busy" || fail "沒有 vcam_busy 事件"
-  [[ "$(tail -1 $TMP/busy.log)" == *'"bye"'* ]] && ok "最後一行是 bye" || fail "最後一行不是 bye"
-  kill -0 $F 2>/dev/null && ok "第一個引擎還活著" || fail "第一個引擎被殺了"
+  [[ $RC -eq 3 ]] && pass "第二個引擎 exit 3" || fail "第二個引擎 exit $RC（預期 3）"
+  command grep -q '"vcam_busy"' $TMP/busy.log && pass "送出 error vcam_busy" || fail "沒有 vcam_busy 事件"
+  [[ "$(tail -1 $TMP/busy.log)" == *'"bye"'* ]] && pass "最後一行是 bye" || fail "最後一行不是 bye"
+  kill -0 $F 2>/dev/null && pass "第一個引擎還活著" || fail "第一個引擎被殺了"
   sleep 1
-  kill -0 $F 2>/dev/null && ok "一秒後仍活著（虛擬鏡頭子程序沒被殺）" || fail "第一個引擎後來掛了"
-  command grep -c "沒有畫面\|Traceback" $TMP/first.log | command grep -qx 0 && ok "第一個引擎沒有錯誤輸出" || fail "第一個引擎有錯誤輸出"
+  kill -0 $F 2>/dev/null && pass "一秒後仍活著（虛擬鏡頭子程序沒被殺）" || fail "第一個引擎後來掛了"
+  command grep -c "沒有畫面\|Traceback" $TMP/first.log | command grep -qx 0 && pass "第一個引擎沒有錯誤輸出" || fail "第一個引擎有錯誤輸出"
   kill -TERM $F; wait $F 2>/dev/null  # 背景工作的 SIGINT 在非互動 shell 會被忽略，所以用 SIGTERM
-  leaked_sem $TMP/first.log && fail "CLI 引擎 SIGTERM 後有 leaked semaphore 警告" || ok "CLI 引擎 SIGTERM 後沒有 leaked semaphore 警告"
+  leaked_sem $TMP/first.log && fail "CLI 引擎 SIGTERM 後有 leaked semaphore 警告" || pass "CLI 引擎 SIGTERM 後沒有 leaked semaphore 警告"
 else
   fail "第一個（CLI）引擎沒起來"
   kill -TERM $F 2>/dev/null; wait $F 2>/dev/null
@@ -87,9 +85,9 @@ echo "== 6. 結束代碼：no_camera → 2、虛擬鏡頭子程序被 kill -9 �
 # vcam_busy → exit 3 已在第 5 節斷言。
 D6=$TMP/nocam; mkdir -p $D6
 ${=ENGINE} --control --data-dir $D6 --video-file $TMP/no_such_video.mp4 --hold 999 </dev/null >$TMP/nocam.log 2>/dev/null; RC=$?
-[[ $RC -eq 2 ]] && ok "找不到鏡頭 exit 2" || fail "找不到鏡頭 exit $RC（預期 2）"
-command grep -q '"no_camera"' $TMP/nocam.log && ok "送出 error no_camera" || fail "沒有 no_camera 事件"
-[[ "$(tail -1 $TMP/nocam.log)" == *'"bye"'* ]] && ok "no_camera 最後一行是 bye" || fail "no_camera 最後一行不是 bye"
+[[ $RC -eq 2 ]] && pass "找不到鏡頭 exit 2" || fail "找不到鏡頭 exit $RC（預期 2）"
+command grep -q '"no_camera"' $TMP/nocam.log && pass "送出 error no_camera" || fail "沒有 no_camera 事件"
+[[ "$(tail -1 $TMP/nocam.log)" == *'"bye"'* ]] && pass "no_camera 最後一行是 bye" || fail "no_camera 最後一行不是 bye"
 
 D7=$TMP/killw; mkdir -p $D7; mkbg $D7/background.png
 mkfifo $TMP/in7
@@ -103,16 +101,16 @@ if waitlog '"ready"' $TMP/ev7.log 240 && waitlog "虛擬鏡頭輸出中" $TMP/er
     T0=$EPOCHREALTIME; kill -9 $WPID
     # 偵測要在 3 秒內：先等 vcam_failed 事件，再等引擎自己結束
     if waitlog '"vcam_failed"' $TMP/ev7.log 30 0.1; then
-      for i in {1..30}; do kill -0 $E 2>/dev/null || break; sleep 0.1; done
+      poll 30 0.1 dead $E
       DT=$(( EPOCHREALTIME - T0 ))
       if kill -0 $E 2>/dev/null; then
         fail "vcam_failed 之後引擎沒有結束"
       else
         wait $E; RC=$?
-        [[ $RC -eq 3 ]] && ok "worker 被 kill -9 → exit 3" || fail "worker 被 kill -9 後 exit $RC（預期 3）"
-        (( DT < 3.0 )) && ok "kill -9 到引擎結束 ${DT[1,4]} 秒（< 3）" || fail "kill -9 到引擎結束 ${DT[1,4]} 秒（預期 < 3）"
-        [[ "$(tail -1 $TMP/ev7.log)" == *'"bye"'* ]] && ok "最後一行是 bye" || fail "最後一行不是 bye"
-        leaked_sem $TMP/err7.log && fail "vcam_failed 收尾有 leaked semaphore 警告" || ok "vcam_failed 收尾沒有 leaked semaphore 警告"
+        [[ $RC -eq 3 ]] && pass "worker 被 kill -9 → exit 3" || fail "worker 被 kill -9 後 exit $RC（預期 3）"
+        (( DT < 3.0 )) && pass "kill -9 到引擎結束 ${DT[1,4]} 秒（< 3）" || fail "kill -9 到引擎結束 ${DT[1,4]} 秒（預期 < 3）"
+        [[ "$(tail -1 $TMP/ev7.log)" == *'"bye"'* ]] && pass "最後一行是 bye" || fail "最後一行不是 bye"
+        leaked_sem $TMP/err7.log && fail "vcam_failed 收尾有 leaked semaphore 警告" || pass "vcam_failed 收尾沒有 leaked semaphore 警告"
       fi
     else fail "worker 被 kill -9 後 3 秒內沒有 vcam_failed"; fi
   else fail "讀不到虛擬鏡頭子程序 pid（鎖檔內容：$WPID）"; fi
@@ -127,6 +125,6 @@ LEFT=$(pgrep -fl '^[^ ]*ython.*(instant_transmission\.py|multiprocessing\.(spawn
 # ENGINE 是凍結版時，它本身與 spawn 出來的子程序命令列都是該執行檔，上面的 python 樣式抓不到
 EXE=(${=ENGINE}); EXE=$EXE[1]   # 先成陣列再取第一個字（單字時 ${${=ENGINE}[1]} 會取到第一個字元）
 [[ $EXE != *python* ]] && LEFT+=$(pgrep -fl -- "${EXE#./}")
-if [[ -n "$LEFT" ]]; then fail "有殘留程序：$LEFT"; else ok "沒有殘留的引擎程序"; fi
+if [[ -n "$LEFT" ]]; then fail "有殘留程序：$LEFT"; else pass "沒有殘留的引擎程序"; fi
 
-if [[ $FAILS -eq 0 ]]; then echo "CONTROL E2E PASS"; else echo "CONTROL E2E FAIL ($FAILS)"; exit 1; fi
+finish "CONTROL E2E PASS" "CONTROL E2E FAIL ($FAILS)"

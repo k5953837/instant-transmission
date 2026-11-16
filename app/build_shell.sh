@@ -17,10 +17,18 @@ mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources"
   "$APP_DIR"/Sources/*.swift \
   -o "$BUNDLE/Contents/MacOS/$NAME"
 
-/usr/bin/swift "$APP_DIR/make_icon.swift" "$BUNDLE/Contents/Resources/AppIcon.icns"
+# 圖示產生要幾秒：快取在 build/AppIcon.icns，只有不存在或 make_icon.swift 比較新才重做
+ICON="$ROOT/build/AppIcon.icns"
+if [[ ! -f "$ICON" || "$APP_DIR/make_icon.swift" -nt "$ICON" ]]; then
+  /usr/bin/swift "$APP_DIR/make_icon.swift" "$ICON"
+fi
+cp "$ICON" "$BUNDLE/Contents/Resources/AppIcon.icns"
 cp "$APP_DIR/Info.plist" "$BUNDLE/Contents/Info.plist"
 plutil -lint "$BUNDLE/Contents/Info.plist" >/dev/null
 
-codesign --force -s - "$BUNDLE"
-codesign --verify --deep --strict "$BUNDLE"
+# IT_SKIP_SIGN=1：呼叫端（scripts/build_app.sh）之後會自己簽，這裡跳過簽章與驗證
+if [[ "${IT_SKIP_SIGN:-0}" != 1 ]]; then
+  codesign --force -s - "$BUNDLE"
+  codesign --verify --deep --strict "$BUNDLE"
+fi
 echo "OK: $BUNDLE"

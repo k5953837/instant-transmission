@@ -31,7 +31,7 @@ import numpy as np
 
 import fx
 import fx_manga
-from vcam_worker import VCAM_LOCK, _vcam_worker
+from vcam_worker import VCAM_LOCK, _vcam_worker, shm_size, shm_views
 
 HERE = Path(__file__).resolve().parent
 MODELS = HERE / "models"
@@ -444,6 +444,7 @@ class Output:
     def __init__(self, w, h, fps, virtual: bool, first_frame=None, protect_live: bool = False):
         self.proc = None
         self.shm = None
+        self.stop = self.seq = self.slots = None  # 共享記憶體上的 numpy 視圖（_start 才建）
         if not virtual:
             return
         _kill_stale_worker(protect_live)
@@ -458,17 +459,16 @@ class Output:
         from multiprocessing import shared_memory
 
         ctx = mp.get_context("spawn")
-        self.shm = shared_memory.SharedMemory(create=True, size=w * h * 3)
-        self.buf = np.ndarray((h, w, 3), np.uint8, buffer=self.shm.buf)
+        self.shm = shared_memory.SharedMemory(create=True, size=shm_size(w, h))
+        self.stop, self.seq, self.slots = shm_views(self.shm.buf, w, h)
+        self.stop[0], self.seq[0] = 0, 0
         if first_frame is not None:
-            self.buf[:] = first_frame
+            self.slots[0] = first_frame  # seq=0 → 最新幀在槽 0
 
         kind, msg = "err", "虛擬鏡頭子程序沒有回應"
         for attempt in range(3):  # 偶爾子程序啟動會卡住，重試
-            self.lock, self.stop, status = ctx.Lock(), ctx.Event(), ctx.Queue()
-            self.proc = ctx.Process(
-                target=_vcam_worker, args=(self.shm.name, w, h, fps, self.lock, self.stop, status), daemon=True
-            )
+            status = ctx.Queue()
+            self.proc = ctx.Process(target=_vcam_worker, args=(self.shm.name, w, h, fps, status), daemon=True)
             self.proc.start()
             try:
                 kind, msg = status.get(timeout=15)
@@ -489,25 +489,17 @@ class Output:
         """沒開虛擬鏡頭（--no-virtual）視為正常；有開就看子程序還在不在。"""
         return self.proc is None or self.proc.is_alive()
 
-    def send(self, frame) -> bool:
-        """回傳 False＝0.2 秒內拿不到鎖，這一幀沒送（呼叫端該檢查子程序還在不在）。"""
+    def send(self, frame):
+        """把最新畫面放進共享記憶體；不會阻塞（沒有鎖）。子程序死了也照寫，由呼叫端用 alive() 發現。"""
         if self.proc is None:
-            return True
-        # 有逾時：子程序若握著鎖時被 kill -9（例如 ./run.sh 清殘留），鎖永遠不會釋放，主迴圈不能卡死在這裡
-        if not self.lock.acquire(timeout=0.2):
-            return False
-        try:
-            np.copyto(self.buf, frame)
-        finally:
-            self.lock.release()
-        return True
+            return
+        n = int(self.seq[0])
+        np.copyto(self.slots[(n + 1) & 1], frame)  # 寫進「不是最新」的那一槽，寫完才發佈
+        self.seq[0] = n + 1
 
     def close(self):
         if self.proc is not None:
-            # Event.set() 要拿 Event 內部的跨程序鎖，子程序每幀 stop.is_set() 也會拿；子程序若在握著它時被
-            # kill -9（vcam_failed 的情境），set() 會永遠卡住、送不出 vcam_failed／bye。子程序已死就不必通知。
-            if self.proc.is_alive():
-                self.stop.set()
+            self.stop[0] = 1  # 子程序每幀都會看這個旗標；它已經死了也沒關係（沒有鎖可卡）
             self.proc.join(timeout=3)
             if self.proc.is_alive():
                 self.proc.kill()
@@ -517,11 +509,8 @@ class Output:
             except ValueError:  # 子程序 kill 後仍沒結束：留給 daemon 機制處理，別讓收尾失敗
                 pass
             self.proc = None
-            # mp 的 Lock／Event 在 spawn 模式下是具名 POSIX semaphore，只有物件被回收（或直譯器正常收尾）時
-            # 才會 sem_unlink。凍結版 engine_main 結束時用 os._exit 跳過直譯器收尾，若這裡還抓著參照，
-            # resource_tracker 會報 "leaked semaphore objects"；所以關閉時就主動放掉參照。
-            self.lock = self.stop = None
         if self.shm is not None:
+            self.stop = self.seq = self.slots = None  # numpy 視圖還抓著 shm.buf，先放掉才能 close
             self.shm.close()
             try:
                 self.shm.unlink()
@@ -821,9 +810,7 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
                 print("⚠️ 處理錯誤，暫時輸出原始畫面：", e)
                 composed, anim, gone = frame, None, False
 
-            sent = out.send(composed)
-            if ctl and not sent and not out.alive():
-                raise VcamFailed("虛擬鏡頭子程序意外結束")
+            out.send(composed)
             if ctl:
                 if anim is not None:
                     state = "vanishing" if anim[1] == "out" else "returning"

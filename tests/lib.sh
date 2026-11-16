@@ -23,14 +23,28 @@ print('BGR mean',[round(b),round(g),round(r)], file=sys.stderr)
 sys.exit(0 if (g>120 and g>b+60 and g>r+60) else 1)" "$1"
 }
 
-# waitlog <pattern> <file> <tries> [sleep]：每 sleep 秒（預設 0.25）看一次 file 有沒有 pattern，找到回 0、逾時回 1
-waitlog() {
-  local i
-  for i in {1..$3}; do
-    command grep -q "$1" "$2" && return 0
-    sleep ${4:-0.25}
+# poll <tries> <sleep> <cmd...>：最多執行 tries 次 cmd（每次之間睡 sleep 秒），成功回 0、全失敗回 1。
+# 所有「等到某條件」的測試等待都建立在這一個原語上。
+poll() {
+  local n=$1 s=$2 i
+  shift 2
+  for ((i = 0; i < n; i++)); do
+    "$@" && return 0
+    sleep $s
   done
   return 1
+}
+
+# waitlog <pattern> <file> <tries> [sleep]：每 sleep 秒（預設 0.25）看一次 file 有沒有 pattern，找到回 0、逾時回 1
+waitlog() { poll $3 ${4:-0.25} command grep -q -- "$1" "$2"; }
+
+# pass／fail／finish：zsh 測試腳本共用的結果統計（FAILS 是失敗計數）
+FAILS=0
+pass() { echo "PASS $1"; }
+fail() { echo "FAIL $1${2:+ — $2}"; FAILS=$((FAILS + 1)); }
+# finish <全過時印的字> <有失敗時印的字>：印結論並以對應的結束碼離開
+finish() {
+  if ((FAILS == 0)); then echo "$1"; else echo "$2"; exit 1; fi
 }
 
 # 虛擬鏡頭子程序的鎖檔路徑：從 vcam_worker.py 讀，不另外寫死（路徑改了這裡跟著變，不會變成「永遠沒人用」）。
@@ -46,16 +60,6 @@ try: fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
 except OSError: sys.exit(0)
 fcntl.flock(fd,fcntl.LOCK_UN); os.close(fd)  # 立刻放掉：別等直譯器收尾，免得撞上正在啟動的引擎（它們用 LOCK_NB 不重試）
 sys.exit(1)" "$VCAM_LOCK"
-}
-
-# waitlog_cmd <command> <tries> [sleep]，每 sleep 秒（預設 0.25）執行一次 command，成功回 0、逾時回 1
-waitlog_cmd() {
-  local i
-  for i in {1..$2}; do
-    $1 && return 0
-    sleep ${3:-0.25}
-  done
-  return 1
 }
 
 # leaked_sem <log>：引擎結束後 log 裡有沒有 resource_tracker 的 "leaked semaphore" 警告（有＝回 0）。

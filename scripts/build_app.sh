@@ -41,7 +41,7 @@ fi
 
 # ---------- 2. 外殼 ----------
 step "編譯外殼（app/build_shell.sh）"
-app/build_shell.sh
+IT_SKIP_SIGN=1 app/build_shell.sh   # 下面會由內而外重簽整包，外殼不必先簽一次
 
 # ---------- 3. 把引擎放進去 ----------
 step "複製引擎到 Contents/Resources/engine/"
@@ -88,25 +88,7 @@ if ((!INSTALL)); then
 fi
 
 # ---------- 6. 結束正在跑的舊版 ----------
-installed_pids() { pgrep -f -- "$DEST/Contents/MacOS/$NAME" || true; }
-wait_gone() { # wait_gone <秒>
-  local i
-  for ((i = 0; i < $1 * 10; i++)); do
-    [[ -z "$(installed_pids)" ]] && return 0
-    sleep 0.1
-  done
-  return 1
-}
-if [[ -n "$(installed_pids)" ]]; then
-  step "結束正在執行的 $DEST"
-  osascript -e "tell application id \"$BUNDLE_ID\" to quit" >/dev/null 2>&1 || true
-  if ! wait_gone 8; then
-    echo "8 秒內沒結束，改送 SIGTERM（外殼會走正常的結束流程）"
-    installed_pids | xargs kill -TERM 2>/dev/null || true
-    wait_gone 12 || die "舊版 App 沒有結束（pid $(installed_pids | tr '\n' ' ')），先手動結束再重跑；不強制 SIGKILL 以免留下孤兒引擎"
-  fi
-  echo "舊版已結束"
-fi
+scripts/quit_app.sh "$BUNDLE_ID" "$DEST/Contents/MacOS/$NAME" || die "舊版 App 沒有結束，先手動結束再重跑"
 
 # ---------- 7. 原子替換 ----------
 step "安裝到 $DEST"

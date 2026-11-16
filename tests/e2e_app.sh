@@ -7,10 +7,12 @@
 # 不碰真的資料夾（IT_DATA_DIR）與登入項目；結束時收掉自己開的 App 與引擎、刪暫存。
 cd "${0:A:h}/.."
 source tests/lib.sh
+zmodload zsh/datetime   # $EPOCHREALTIME（量測各項花的時間）
 
 REEL=${1:?用法：tests/e2e_app.sh <reel.mp4>}
 [[ -f $REEL ]] || { echo "找不到影片 $REEL"; exit 2; }
 REEL=${REEL:A}
+BUNDLE_ID="local.instant-transmission"
 APP="/Applications/瞬間移動.app"
 APP_BIN="$APP/Contents/MacOS/瞬間移動"
 ENGINE_PATH="$APP/Contents/Resources/engine/engine"
@@ -18,27 +20,17 @@ REAL_LOG="$HOME/Library/Logs/瞬間移動/engine.log"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/it-e2e.XXXXXX")
 DATA="$TMP/data"
 STATUS="$TMP/status"
-FAILS=0
 UP=0
-
-pass() { echo "PASS $1"; }
-fail() { echo "FAIL $1${2:+ — $2}"; FAILS=$((FAILS + 1)); }
 
 app_pids() { bundle_pids "$APP_BIN"; }
 engine_pids() { bundle_pids "$ENGINE_PATH"; }
-now() { perl -MTime::HiRes=time -e 'printf "%.1f", time'; }
+has_app() { [[ -n "$(app_pids)" ]]; }
 
 OWNED=0   # 事前檢查通過後才設 1：檢查沒過（使用者自己的 App／引擎在跑）時，清理絕不能去結束它們
 cleanup() {
-  local p i
   ((OWNED)) || { rm -rf "$TMP"; return; }
-  if [[ -n "$(app_pids)" ]]; then
-    osascript -e 'tell application id "local.instant-transmission" to quit' >/dev/null 2>&1
-    for i in {1..80}; do [[ -z "$(app_pids)" ]] && break; sleep 0.1; done
-    [[ -n "$(app_pids)" ]] && app_pids | xargs kill -TERM 2>/dev/null
-    for i in {1..120}; do [[ -z "$(app_pids)" ]] && break; sleep 0.1; done
-    [[ -n "$(app_pids)" ]] && app_pids | xargs kill -9 2>/dev/null
-  fi
+  # 這個 App 是本測試開的（事前檢查保證測試開始時沒有任何實例），所以 --kill 只會收到自己的
+  scripts/quit_app.sh "$BUNDLE_ID" "$APP_BIN" --kill >/dev/null 2>&1
   # 事前檢查保證測試開始時沒有任何包內引擎，所以現在剩下的都是這次測試留下的
   [[ -n "$(engine_pids)" ]] && engine_pids | xargs kill -9 2>/dev/null
   rm -rf "$TMP"
@@ -75,24 +67,12 @@ wait_running() { waitlog "^PHASE running" "$STATUS" ${1:-120}; }   # 每 0.25 �
 state_events() { count_lines -E "^EVENT state (vanishing|gone|returning|live)$" "$STATUS"; }
 state_count() { count_lines "^EVENT state $1\$" "$STATUS"; }
 last_state() { command grep -E '^EVENT state (vanishing|gone|returning|live)$' "$STATUS" | tail -1 | awk '{print $3}'; }
+last_is() { [[ "$(last_state)" == "$1" ]]; }
+count_above() { (( $(state_count "$1") > $2 )); }
 # wait_last <state> <逾時秒>：等最後一個狀態事件變成 state
-wait_last() {
-  local i
-  for ((i = 0; i < $2 * 4; i++)); do
-    [[ "$(last_state)" == "$1" ]] && return 0
-    sleep 0.25
-  done
-  return 1
-}
+wait_last() { poll $(( $2 * 4 )) 0.25 last_is "$1"; }
 # wait_count <state> <大於這個數> <逾時秒>：等某狀態事件的累計次數超過 base
-wait_count() {
-  local i
-  for ((i = 0; i < $3 * 4; i++)); do
-    (( $(state_count "$1") > $2 )) && return 0
-    sleep 0.25
-  done
-  return 1
-}
+wait_count() { poll $(( $3 * 4 )) 0.25 count_above "$1" "$2"; }
 # grab_stable <want> <out.jpg>：讀回一張，且讀回前後狀態沒有變動、最後狀態就是 want 才算數（回 0）
 grab_stable() {
   local n0 n1
@@ -104,8 +84,10 @@ grab_stable() {
 menubar_items() {
   osascript -e 'tell application "System Events" to tell process "瞬間移動" to count of menu bar items of menu bar 1' 2>/dev/null
 }
+menubar_ready() { local n; n=$(menubar_items); (( ${n:-0} >= 1 )); }
 front_app() { osascript -e 'tell application "System Events" to get name of first process whose frontmost is true' 2>/dev/null; }
 screen_locked() { ioreg -n Root -d1 -a | plutil -p - 2>/dev/null | command grep -q '"CGSSessionScreenIsLocked" => true'; }
+finder_front() { [[ "$(front_app)" == Finder ]]; }
 FRONT_NOTE=""
 hotkey() { # 真的按 ⌃⌥⌘T（key code 17 = T），Finder 在最前面
   # 螢幕鎖定時 loginwindow 是最前面，任何程式都搶不到前景（等它只是白白花時間，而熱鍵要在影片兩次手勢之間約 18 秒的安靜時段內按完）；
@@ -114,8 +96,7 @@ hotkey() { # 真的按 ⌃⌥⌘T（key code 17 = T），Finder 在最前面
     FRONT_NOTE="；注意：螢幕鎖定中，Finder 前景這個條件沒有驗證到"
   else
     osascript -e 'tell application "Finder" to activate' >/dev/null 2>&1
-    local i; for i in {1..20}; do [[ "$(front_app)" == Finder ]] && break; sleep 0.1; done
-    [[ "$(front_app)" == Finder ]] || return 1
+    poll 20 0.1 finder_front || return 1
   fi
   osascript -e 'tell application "System Events" to key code 17 using {control down, option down, command down}'
 }
@@ -130,15 +111,6 @@ tell application "System Events"
 end tell
 OSA
 }
-wait_cond() { # wait_cond <秒> <指令…>：用真實時間輪詢到成功
-  local limit=$1 t0; shift
-  t0=$(now)
-  while :; do
-    "$@" && return 0
-    (( $(now) - t0 >= limit )) && return 1
-    sleep 0.2
-  done
-}
 no_app() { [[ -z "$(app_pids)" ]]; }
 no_engine() { [[ -z "$(engine_pids)" ]]; }
 lock_free() { ! vcam_locked; }
@@ -146,18 +118,19 @@ lock_free() { ! vcam_locked; }
 # ---------- a ----------
 case_a() {
   launch_app a
-  local ok=0 i items=0
-  for i in {1..120}; do [[ -n "$(app_pids)" ]] && break; sleep 0.25; done
-  for i in {1..120}; do items=$(menubar_items); [[ ${items:-0} -ge 1 ]] && break; sleep 0.25; done
-  if [[ -z "$(app_pids)" ]]; then fail "a 啟動：App 行程沒出現"; return; fi
-  if [[ ${items:-0} -lt 1 ]]; then fail "a 啟動：選單列沒有圖示（System Events 數到 ${items:-?} 個）"; return; fi
+  local ok=0 i items
+  poll 120 0.25 has_app
+  poll 120 0.25 menubar_ready
+  if ! has_app; then fail "a 啟動：App 行程沒出現"; return; fi
+  items=$(menubar_items)
+  if (( ${items:-0} < 1 )); then fail "a 啟動：選單列沒有圖示（System Events 數到 ${items:-?} 個）"; return; fi
   if ! wait_running 120; then fail "a 啟動：30 秒內沒進入執行中" "$(tail -3 "$STATUS" | tr '\n' ';')"; return; fi
   # 影片裡的手勢會讓畫面消失：等到狀態是 live、且讀回前後沒有狀態變動才取樣，取不到就等下一輪
   local why="沒有取到穩定的 live 畫面"
   for i in {1..8}; do
     wait_last live 30 || continue
     if grab_stable live "$TMP/a.jpg"; then
-      if is_green "$TMP/a.jpg" 2>"$TMP/a.bgr"; then why="live 狀態讀回卻是綠色板 $(cat "$TMP/a.bgr")"; else ok=1; why=$(cat "$TMP/a.bgr"); fi
+      if why=$(is_green "$TMP/a.jpg" 2>&1); then why="live 狀態讀回卻是綠色板 $why"; else ok=1; fi
       break
     fi
   done
@@ -174,8 +147,8 @@ case_b() {
     wait_count gone $base 45 || break
     sleep 0.3
     if grab_stable gone "$TMP/b.jpg"; then
-      if is_green "$TMP/b.jpg" 2>"$TMP/b.bgr"; then ok=1; why=$(cat "$TMP/b.bgr")
-      else why="消失後讀回不是背景板 $(cat "$TMP/b.bgr")"; fi
+      if why=$(is_green "$TMP/b.jpg" 2>&1); then ok=1
+      else why="消失後讀回不是背景板 $why"; fi
       break
     fi
     why="讀回時狀態有變動，沒有穩定的 gone 畫面"
@@ -187,7 +160,7 @@ case_b() {
 # 影片每 23.6 秒循環、手勢在約 2.4 與 6.4 秒：等「回來」完成後那段約 18 秒沒有手勢，熱鍵就在那段時間按。
 case_c() {
   ((UP)) || { fail "c 真熱鍵：前置失敗（App 沒起來）"; return; }
-  local attempt base ok=0 why="" tried=""
+  local attempt base ok=0 why="" tried="" BGR1 BGR2
   SCREEN_LOCKED=""; screen_locked && SCREEN_LOCKED=1
   for attempt in 1 2 3; do
     ((attempt > 1)) && tried="$tried [第 $((attempt - 1)) 次：$why]"
@@ -200,15 +173,15 @@ case_c() {
     if ! wait_count gone $base 4; then why="按熱鍵後 4 秒內沒有消失"; continue; fi
     sleep 0.3
     grab_stable gone "$TMP/c1.jpg" || { why="熱鍵消失後讀回時狀態有變動"; continue; }
-    is_green "$TMP/c1.jpg" 2>"$TMP/c1.bgr" || { why="熱鍵消失後讀回不是背景板 $(cat "$TMP/c1.bgr")"; ok=-1; break; }
+    BGR1=$(is_green "$TMP/c1.jpg" 2>&1) || { why="熱鍵消失後讀回不是背景板 $BGR1"; ok=-1; break; }
     # 再按一次：回來
     base=$(state_count live)
     hotkey || { why="Finder 沒有成為最前面的程式"; continue; }
     if ! wait_count live $base 4; then why="再按熱鍵後 4 秒內沒有回來"; continue; fi
     sleep 0.3
     grab_stable live "$TMP/c2.jpg" || { why="熱鍵回來後讀回時狀態有變動"; continue; }
-    if is_green "$TMP/c2.jpg" 2>"$TMP/c2.bgr"; then why="熱鍵回來後讀回仍是背景板 $(cat "$TMP/c2.bgr")"; ok=-1; break; fi
-    ok=1; why="消失 $(cat "$TMP/c1.bgr")、回來 $(cat "$TMP/c2.bgr")"; break
+    if BGR2=$(is_green "$TMP/c2.jpg" 2>&1); then why="熱鍵回來後讀回仍是背景板 $BGR2"; ok=-1; break; fi
+    ok=1; why="消失 $BGR1、回來 $BGR2"; break
   done
   ((ok == 1)) && pass "c 真熱鍵：按 ⌃⌥⌘T → 消失（綠）→ 再按回來（真實畫面）（$why）$FRONT_NOTE" || fail "c 真熱鍵" "$why$tried"
 }
@@ -217,25 +190,23 @@ case_c() {
 case_d() {
   ((UP)) || { fail "d 選單結束：前置失敗（App 沒起來）"; return; }
   if ! click_quit 2>"$TMP/d.err" >/dev/null; then fail "d 選單結束：點不到選單項目「結束」" "$(cat "$TMP/d.err")"; return; fi
-  local ok=0 t0
-  t0=$(now)
-  wait_cond 8 no_app && wait_cond 8 no_engine && wait_cond 8 lock_free && ok=1
-  ((ok)) && pass "d 選單「結束」：App 與包內引擎都消失、虛擬鏡頭鎖釋放（約 $(printf %.1f $(( $(now) - t0 )))s，每項上限 8s）" \
+  local ok=0 t0=$EPOCHREALTIME
+  poll 40 0.2 no_app && poll 40 0.2 no_engine && poll 40 0.2 lock_free && ok=1
+  ((ok)) && pass "d 選單「結束」：App 與包內引擎都消失、虛擬鏡頭鎖釋放（約 $(printf %.1f $(( EPOCHREALTIME - t0 )))s，每項上限 8s）" \
          || fail "d 選單「結束」" "App=$(app_pids | tr '\n' ' ') 引擎=$(engine_pids | tr '\n' ' ') 鎖=$(vcam_locked && echo 持有 || echo 空閒)"
 }
 
 # ---------- e ----------
 case_e() {
   launch_app e
-  local pid i
-  for i in {1..120}; do pid=$(app_pids | head -1); [[ -n "$pid" ]] && break; sleep 0.25; done
+  local pid
+  poll 120 0.25 has_app; pid=$(app_pids | head -1)
   if [[ -z "$pid" ]] || ! wait_running 120; then fail "e kill -9：重新啟動後沒進入執行中"; return; fi
   [[ -n "$(engine_pids)" ]] || { fail "e kill -9：執行中卻找不到包內引擎行程"; return; }
   kill -9 $pid
-  local t0 ok=0
-  t0=$(now)
-  wait_cond 8 no_engine && wait_cond 8 lock_free && ok=1
-  ((ok)) && pass "e 外殼被 kill -9：包內引擎讀到 stdin EOF 自行結束、鎖釋放（約 $(printf %.1f $(( $(now) - t0 )))s）" \
+  local ok=0 t0=$EPOCHREALTIME
+  poll 40 0.2 no_engine && poll 40 0.2 lock_free && ok=1
+  ((ok)) && pass "e 外殼被 kill -9：包內引擎讀到 stdin EOF 自行結束、鎖釋放（約 $(printf %.1f $(( EPOCHREALTIME - t0 )))s）" \
          || fail "e 外殼被 kill -9" "引擎=$(engine_pids | tr '\n' ' ') 鎖=$(vcam_locked && echo 持有 || echo 空閒)"
 }
 
@@ -253,5 +224,4 @@ case_f() {
 case_a; case_b; case_c; case_d; case_e; case_f
 
 echo "----"
-if ((FAILS == 0)); then echo "ALL PASS"; else echo "$FAILS FAIL"; fi
-exit $((FAILS > 0))
+finish "ALL PASS" "$FAILS FAIL"
