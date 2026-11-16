@@ -33,15 +33,19 @@ waitlog() {
   return 1
 }
 
+# 虛擬鏡頭子程序的鎖檔路徑：從 vcam_worker.py 讀，不另外寫死（路徑改了這裡跟著變，不會變成「永遠沒人用」）。
+VCAM_LOCK=$(command sed -n 's/^VCAM_LOCK = "\(.*\)"$/\1/p' vcam_worker.py)
+[[ -n $VCAM_LOCK ]] || { echo "tests/lib.sh：讀不到 vcam_worker.py 的 VCAM_LOCK（要在專案根目錄 source）" >&2; exit 2; }
+
 # vcam_locked：虛擬鏡頭子程序的 flock 目前是否被持有（持有＝有引擎正在輸出）。拿得到鎖＝沒人用，回 1。
 vcam_locked() {
   $PY -c "
 import fcntl,os,sys
-fd=os.open('/tmp/instant_transmission_vcam.lock',os.O_RDWR|os.O_CREAT,0o644)
+fd=os.open(sys.argv[1],os.O_RDWR|os.O_CREAT,0o644)
 try: fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
 except OSError: sys.exit(0)
 fcntl.flock(fd,fcntl.LOCK_UN); os.close(fd)  # 立刻放掉：別等直譯器收尾，免得撞上正在啟動的引擎（它們用 LOCK_NB 不重試）
-sys.exit(1)"
+sys.exit(1)" "$VCAM_LOCK"
 }
 
 # waitlog_cmd <command> <tries> [sleep]，每 sleep 秒（預設 0.25）執行一次 command，成功回 0、逾時回 1

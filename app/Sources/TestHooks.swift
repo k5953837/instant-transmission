@@ -1,6 +1,7 @@
 import Foundation
 
-/// 測試專用的外掛點。只有環境變數 `IT_TEST_CONTROL=<fifo 路徑>` 有設時才啟用；沒設時整個檔案不影響外殼行為。
+/// 測試專用的外掛點。控制通道等主要功能只有 `IT_TEST_CONTROL=<fifo 路徑>` 有設時才啟用；
+/// 下面列的其他 IT_* 環境變數各自生效。全部都沒設時整個檔案不影響外殼行為。
 ///
 /// - 控制通道：外殼從 FIFO 讀一行一個指令（`start`／`stop`／`toggle`／`camera <名稱|auto>`／`quit`），
 ///   由 AppDelegate 轉成與選單項目相同的動作方法，這裡只負責讀行、排到主執行緒。

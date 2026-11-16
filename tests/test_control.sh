@@ -98,7 +98,7 @@ E=$!; PIDS+=($E)
 exec 3>$TMP/in7
 if waitlog '"ready"' $TMP/ev7.log 240 && waitlog "虛擬鏡頭輸出中" $TMP/err7.log 40; then
   sleep 1
-  WPID=$(cat /tmp/instant_transmission_vcam.lock 2>/dev/null)   # 虛擬鏡頭子程序把自己的 pid 寫在鎖檔
+  WPID=$(cat $VCAM_LOCK 2>/dev/null)   # 虛擬鏡頭子程序把自己的 pid 寫在鎖檔
   if [[ "$WPID" == <-> ]] && kill -0 $WPID 2>/dev/null; then
     T0=$EPOCHREALTIME; kill -9 $WPID
     # 偵測要在 3 秒內：先等 vcam_failed 事件，再等引擎自己結束

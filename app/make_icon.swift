@@ -29,6 +29,7 @@ func render(pixels: Int) -> Data {
         white.draw(in: NSRect(x: (s - w) / 2, y: (s - h) / 2, width: w, height: h))
     } else {
         FileHandle.standardError.write(Data("找不到 SF Symbol hand.point.up.left.fill\n".utf8))
+        try? FileManager.default.removeItem(atPath: iconset)
         exit(1)
     }
     NSGraphicsContext.restoreGraphicsState()

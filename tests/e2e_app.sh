@@ -51,6 +51,9 @@ trap 'exit 130' INT TERM   # 被中斷時也要走 EXIT 的清理
 [[ -z "$(app_pids)" ]] || { echo "$APP 已經在執行，先結束它再測"; exit 2; }
 [[ -z "$(engine_pids)" ]] || { echo "已有包內引擎行程在跑，先處理再測"; exit 2; }
 vcam_locked && { echo "OBS Virtual Camera 正被別的程式使用，先關掉再測"; exit 2; }
+# 這裡只設 IT_DATA_DIR（沒有 IT_TEST_CONTROL），外殼啟動時會真的請 OBS Studio 結束：別替使用者關掉正在錄影／直播的 OBS
+[[ "$(osascript -e 'application id "com.obsproject.obs-studio" is running' 2>/dev/null)" == true ]] \
+  && { echo "OBS Studio 正在執行（App 啟動時會請它結束），先自己關掉再測"; exit 2; }
 OWNED=1
 # IT_DATA_DIR 讓外殼改用測試的 UserDefaults 網域：清掉之前（例如中斷的 lifecycle_test）留下的鏡頭／特效／預覽設定
 defaults delete local.instant-transmission.test 2>/dev/null
@@ -127,12 +130,11 @@ tell application "System Events"
 end tell
 OSA
 }
-wait_cond() { # wait_cond <秒> <指令…>：用真實時間輪詢到成功，花的秒數放 $ELAPSED
-  local limit=$1 t0 t; shift
+wait_cond() { # wait_cond <秒> <指令…>：用真實時間輪詢到成功
+  local limit=$1 t0; shift
   t0=$(now)
   while :; do
-    "$@" && { ELAPSED=$(printf %.1f $(( $(now) - t0 ))); return 0; }
-    ELAPSED=$(printf %.1f $(( $(now) - t0 )))
+    "$@" && return 0
     (( $(now) - t0 >= limit )) && return 1
     sleep 0.2
   done
