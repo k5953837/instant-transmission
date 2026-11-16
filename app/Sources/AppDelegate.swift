@@ -96,6 +96,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var phase: Phase = .standby
     private var engine: Engine?
     private var startToken = 0
+    /// App 正在結束：之後不得再啟動引擎（例如換鏡頭時 stopEngine 的 then 還沒跑完）。
+    private var terminating = false
     private var cameraName: String?
     private var engState = "live"
     private var countdown: Int?
@@ -132,6 +134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        terminating = true
         startToken += 1
         guard let e = engine, !e.hasExited else { return .terminateNow }
         phase = .stopping
@@ -205,12 +208,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func startEngine() {
-        guard phase == .standby || phase == .error else { return }
-        if let old = engine, !old.hasExited {
-            // 送出致命錯誤（vcam_failed 等）的引擎可能還在收尾、還握著鏡頭：先收乾淨再開新的，
-            // 否則 engine 被換掉後舊的就沒人管（結束 App 時也不會被收掉）。
-            stopEngine { self.startEngine() }
-            return
+        guard !terminating, phase == .standby || phase == .error else { return }
+        if let old = engine {
+            if !old.hasExited {
+                // 送出致命錯誤（vcam_failed 等）的引擎可能還在收尾、還握著鏡頭：先收乾淨再開新的，
+                // 否則 engine 被換掉後舊的就沒人管（結束 App 時也不會被收掉）。
+                stopEngine { self.startEngine() }
+                return
+            }
+            // 已結束但結束回呼還在路上：先脫鉤，遲到的 onExit 才不會把這次啟動打成錯誤、擋掉 launchEngine。
+            engine = nil
         }
         phase = .starting
         resetRunState()
@@ -394,6 +401,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func fatal(_ code: String, short: String, detail: String) {
+        // 停止中（使用者按停止／換鏡頭重啟／結束 App）收到的致命錯誤不要把狀態翻成錯誤：
+        // 否則停止還沒完成就出現可按的「重新開始」，stopEngine 收尾時又被蓋回待命。
+        guard phase == .starting || phase == .running else { return }
         errorShort = short
         errorDetail = detail
         phase = .error

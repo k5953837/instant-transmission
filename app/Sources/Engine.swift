@@ -33,14 +33,16 @@ final class Engine {
         exitGroup.enter()
         eofGroup.enter()
 
-        stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+        // 強參照 self 直到 EOF（EOF 時把 handler 設 nil 就解開）：若用 weak，Engine 在 EOF 前被釋放時
+        // eofGroup 永遠不會 leave，libdispatch 會因「Group object deallocated while in use」讓外殼當掉。
+        stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
             if data.isEmpty {
                 handle.readabilityHandler = nil
-                self?.eofGroup.leave()
+                self.eofGroup.leave()
                 return
             }
-            self?.consume(data)
+            self.consume(data)
         }
         process.terminationHandler = { [weak self] proc in
             guard let self = self else { return }

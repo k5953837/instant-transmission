@@ -514,10 +514,18 @@ class Output:
         """沒開虛擬鏡頭（--no-virtual）視為正常；有開就看子程序還在不在。"""
         return self.proc is None or self.proc.is_alive()
 
-    def send(self, frame):
-        if self.proc is not None:
-            with self.lock:
-                np.copyto(self.buf, frame)
+    def send(self, frame) -> bool:
+        """回傳 False＝0.2 秒內拿不到鎖，這一幀沒送（呼叫端該檢查子程序還在不在）。"""
+        if self.proc is None:
+            return True
+        # 有逾時：子程序若握著鎖時被 kill -9（例如 ./run.sh 清殘留），鎖永遠不會釋放，主迴圈不能卡死在這裡
+        if not self.lock.acquire(timeout=0.2):
+            return False
+        try:
+            np.copyto(self.buf, frame)
+        finally:
+            self.lock.release()
+        return True
 
     def close(self):
         if self.proc is not None:
@@ -556,6 +564,7 @@ class Control:
         os.dup2(2, 1)
         sys.stdout = sys.stderr
         self._lock = threading.Lock()
+        self._closed = False  # 已送 bye：之後（例如讀取緒回 bad_command）一律不再送，bye 必須是最後一行
         self.quit = threading.Event()
         self.cmds: queue.Queue = queue.Queue()
         threading.Thread(target=self._read_stdin, daemon=True).start()
@@ -564,6 +573,9 @@ class Control:
         # ensure_ascii：不管外殼給的 locale 是什麼，事件行都是純 ASCII，不會編碼出錯
         line = "@ " + json.dumps({"event": event, **fields}, ensure_ascii=True)
         with self._lock:
+            if self._closed:
+                return
+            self._closed = event == "bye"
             try:
                 self._out.write(line + "\n")
                 self._out.flush()
@@ -721,6 +733,7 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
                         if rebg is None:
                             rebg = {"t0": now, "n": 6, "frames": []}
                             anim, gone, remote_toggle[0] = None, False, False
+                            progress = 0.0  # 重拍期間不偵測手勢：舊進度留著的話，拍完第一幀會誤報 charging、閃一下光暈
                     elif c[0] == "preview":
                         if c[1]:
                             show = True
@@ -819,8 +832,8 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
                 print("⚠️ 處理錯誤，暫時輸出原始畫面：", e)
                 composed, anim, gone = frame, None, False
 
-            out.send(composed)
-            if ctl and n % 30 == 0 and not out.alive():
+            sent = out.send(composed)
+            if ctl and (not sent or n % 30 == 0) and not out.alive():
                 # 例如 ./run.sh 啟動時把我們的子程序當殘留清掉：不能繼續假裝「輸出中」
                 raise VcamFailed("虛擬鏡頭子程序意外結束")
             if ctl:
