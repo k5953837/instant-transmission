@@ -742,7 +742,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func updateStatusIcon() {
-        guard let button = statusItem.button else { return }
+        // statusItem 在 buildMenu 之前是 nil：第二個實例在 applicationDidFinishLaunching 一開頭就 terminate，
+        // 會經 applicationShouldTerminate → transition → refresh 走到這裡，不能強制解包。
+        guard let button = statusItem?.button else { return }
         let symbol: String
         var title = ""
         switch phase {
