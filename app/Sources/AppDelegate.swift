@@ -334,6 +334,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let name = ev["event"] as? String else { return }
         switch name {
         case "ready":
+            guard phase == .starting else { break }  // 停止中收到遲來的 ready 不要把狀態拉回執行中
             phase = .running
             cameraName = ev["camera"] as? String
             needBg = !((ev["has_bg"] as? Bool) ?? true)
@@ -371,7 +372,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "no_bg":
             needBg = true
         case "bad_command":
-            lastErrorMsg = msg  // 外殼自己送錯指令，只留記錄，不打擾使用者
+            NSLog("engine bad_command: %@", msg)  // 外殼自己送錯指令，只留記錄，不打擾使用者（也不當成之後結束的原因）
+        case "bg_save_failed":
+            countdown = nil  // 倒數已結束；不清掉的話狀態會卡在「倒數 1」、重拍背景永遠停用
+            lastErrorMsg = msg
         default:
             lastErrorMsg = msg
         }
@@ -386,8 +390,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: 動作
 
-    private func send(_ cmd: String) {
-        guard phase == .running else { return }
+    /// toggle／rebg 只在執行中送；fx／preview 這類設定在啟動中也要送（引擎會先排在 stdin，ready 後套用），
+    /// 否則啟動中改的設定只寫進 UserDefaults，引擎卻沿用啟動參數。
+    private func send(_ cmd: String, allowStarting: Bool = false) {
+        guard phase == .running || (allowStarting && phase == .starting) else { return }
         engine?.send(cmd)
     }
 
@@ -416,13 +422,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func pickFx(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
         Settings.fx = id
-        send("fx \(id)")
+        send("fx \(id)", allowStarting: true)
         refresh()
     }
 
     @objc private func togglePreview() {
         Settings.preview.toggle()
-        send(Settings.preview ? "preview on" : "preview off")
+        send(Settings.preview ? "preview on" : "preview off", allowStarting: true)
         refresh()
     }
 
@@ -495,7 +501,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
-        if menu === self.menu { rebuildCameraMenu(); refresh() }
+        if menu === self.menu { refresh() }  // 鏡頭子選單由 menuNeedsUpdate 在打開時重建
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -510,7 +516,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for d in session.devices {
             let n = d.localizedName
             let low = n.lowercased()
-            if low.contains("obs") || low.contains("virtual") { continue }
+            // 與引擎的 _is_input_candidate 一致：桌上視角引擎不收，列出來選了只會 no_camera
+            if low.contains("obs") || low.contains("virtual") || low.contains("desk view") || n.contains("桌上") { continue }
             if !names.contains(n) { names.append(n) }
         }
         return names

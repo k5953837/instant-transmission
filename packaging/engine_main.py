@@ -59,9 +59,9 @@ if __name__ == "__main__":
         _stub_matplotlib()
     from instant_transmission import main
 
-    main()
+    code = main()
     # main() 正常返回（含 Ctrl-C）後直接結束：避免直譯器收尾時 mediapipe 的 __del__ 噴
     # "Exception ignored ... TypeError" 雜訊（main 的 finally 已先關閉輸出與鏡頭）。
     sys.stdout.flush()
     sys.stderr.flush()
-    os._exit(0)
+    os._exit(code or 0)  # 控制模式的結束代碼（2／3／1）要傳回外殼，見 docs/PROTOCOL.md

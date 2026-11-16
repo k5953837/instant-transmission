@@ -392,7 +392,6 @@ WORKER_PIDFILE = Path("/tmp/instant_transmission_vcam.pid")
 
 def _parent_alive(pid: int) -> bool:
     """pid 的父程序還活著嗎？父程序死掉後子程序會被 launchd（pid 1）收養。"""
-    import os
     import subprocess
 
     out = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
