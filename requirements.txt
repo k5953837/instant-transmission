@@ -1,0 +1,8 @@
+mediapipe
+opencv-python
+pyvirtualcam
+numpy
+pyobjc-framework-AVFoundation
+pyobjc-framework-CoreMedia
+pyobjc-framework-Quartz
+pyobjc-framework-libdispatch
