@@ -29,7 +29,7 @@ engine --control --data-dir <DIR> [--camera-name <名稱片段>] [--fx manga|gok
 
 ## 事件（stdout）
 
-一行一個，格式固定為 `@ ` 加單行 JSON，每行立刻 flush。其他 stdout 行外殼一律忽略。
+一行一個，格式固定為 `@ ` 加單行 JSON（事件名稱放在 `"event"` 欄位，例 `@ {"event": "state", "state": "gone"}`；非 ASCII 字元以 `\uXXXX` 跳脫），每行立刻 flush。其他 stdout 行外殼一律忽略。
 
 | 事件 | 欄位 | 何時 |
 |---|---|---|
@@ -53,6 +53,8 @@ engine --control --data-dir <DIR> [--camera-name <名稱片段>] [--fx manga|gok
 | `vcam_failed` | OBS Virtual Camera 開不起來 | 送 `bye`，exit 3 |
 | `no_bg` | 還沒拍背景就 `toggle` | 繼續 |
 | `bad_command` | 不認得的指令 | 繼續 |
+| `bg_save_failed` | 背景圖寫不進 data-dir | 繼續（沿用舊背景） |
+| `internal` | 引擎內部未預期錯誤 | 送 `bye`，exit 1 |
 
 ## 結束
 

@@ -15,7 +15,11 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
+import queue
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -281,6 +285,18 @@ def list_cameras():
         print(f"  - {nm}")
 
 
+class NoCamera(Exception):
+    """找不到任何有畫面的鏡頭（含沒有相機權限）。"""
+
+
+class VcamFailed(Exception):
+    """OBS Virtual Camera 開不起來。"""
+
+
+class VcamBusy(Exception):
+    """另一個仍在執行的引擎正在佔用虛擬鏡頭。"""
+
+
 def _is_input_candidate(nm: str) -> bool:
     low = nm.lower()
     return "obs" not in low and "virtual" not in low and "桌上" not in nm and "desk view" not in low
@@ -331,7 +347,7 @@ def open_camera(name: str | None, w: int, h: int):
     if name:
         order = [n for n in names if name.lower() in n.lower()]
         if not order:
-            sys.exit(f"找不到名稱含「{name}」的鏡頭。--list-cameras 看清單。")
+            raise NoCamera(f"找不到名稱含「{name}」的鏡頭。--list-cameras 看清單。")
     else:
         rank = lambda n: 0 if ("macbook" in n.lower() or "facetime" in n.lower() or "內建" in n) else (1 if "iphone" in n.lower() else 2)
         order = sorted(names, key=rank)
@@ -346,10 +362,10 @@ def open_camera(name: str | None, w: int, h: int):
             return cap, f
         print(f"  ✗ {nm}：沒有畫面（MacBook 螢幕蓋著？iPhone 沒靠近？）")
         cap.release()
-    sys.exit("沒有任何鏡頭有畫面。請確認相機權限（系統設定 → 隱私權與安全性 → 相機）。")
+    raise NoCamera("沒有任何鏡頭有畫面。請確認相機權限（系統設定 → 隱私權與安全性 → 相機）。")
 
 
-def capture_background(cap, seconds, show):
+def capture_background(cap, seconds, show, dest=DEFAULT_BG):
     print(f"📸 {seconds} 秒後拍背景，請離開鏡頭畫面…")
     t0 = time.time()
     while time.time() - t0 < seconds:
@@ -366,16 +382,40 @@ def capture_background(cap, seconds, show):
         if ok:
             frames.append(f.astype(np.float32))
     bg = np.median(np.stack(frames), axis=0).astype(np.uint8)
-    cv2.imwrite(str(DEFAULT_BG), bg)
-    print(f"✅ 背景已存到 {DEFAULT_BG}")
+    cv2.imwrite(str(dest), bg)
+    print(f"✅ 背景已存到 {dest}")
     return bg
 
 
 WORKER_PIDFILE = Path("/tmp/instant_transmission_vcam.pid")
 
 
-def _kill_stale_worker():
-    """上次沒收乾淨的虛擬鏡頭子程序會跟這次搶 OBS Virtual Camera（Meet 會變成沒畫面），先清掉。"""
+def _parent_alive(pid: int) -> bool:
+    """pid 的父程序還活著嗎？父程序死掉後子程序會被 launchd（pid 1）收養。"""
+    import os
+    import subprocess
+
+    out = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    try:
+        ppid = int(out)
+    except ValueError:
+        return False
+    if ppid <= 1:
+        return False
+    try:
+        os.kill(ppid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def _kill_stale_worker(protect_live: bool = False):
+    """上次沒收乾淨的虛擬鏡頭子程序會跟這次搶 OBS Virtual Camera（Meet 會變成沒畫面），先清掉。
+
+    protect_live=True（控制模式）：子程序的父引擎還活著 → 不殺，丟 VcamBusy；只清父程序已死的殘留。
+    """
     import os
     import signal as _sig
 
@@ -386,6 +426,8 @@ def _kill_stale_worker():
     try:
         cmd = __import__("subprocess").run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
         if "multiprocessing" in cmd:
+            if protect_live and _parent_alive(pid):
+                raise VcamBusy(f"虛擬鏡頭正被另一個執行中的引擎佔用（子程序 pid {pid}）")
             os.kill(pid, _sig.SIGKILL)
             print(f"🧹 清掉上次殘留的虛擬鏡頭程序 pid {pid}")
     except ProcessLookupError:
@@ -431,14 +473,22 @@ def _vcam_worker(shm_name, w, h, fps, lock, stop, status):
 
 
 class Output:
-    def __init__(self, w, h, fps, virtual: bool, first_frame=None):
+    def __init__(self, w, h, fps, virtual: bool, first_frame=None, protect_live: bool = False):
         self.proc = None
+        self.shm = None
         if not virtual:
             return
         import multiprocessing as mp
         from multiprocessing import shared_memory
 
-        _kill_stale_worker()
+        _kill_stale_worker(protect_live)
+        try:
+            self._start(mp, shared_memory, w, h, fps, first_frame)
+        except BaseException:  # 含 SIGTERM 轉成的 KeyboardInterrupt：不留下子程序與共享記憶體
+            self.close()
+            raise
+
+    def _start(self, mp, shared_memory, w, h, fps, first_frame):
         ctx = mp.get_context("spawn")
         self.shm = shared_memory.SharedMemory(create=True, size=w * h * 3)
         self.buf = np.ndarray((h, w, 3), np.uint8, buffer=self.shm.buf)
@@ -462,7 +512,7 @@ class Output:
                 self.proc.join(timeout=2)
         if kind != "ok":
             self.close()
-            sys.exit(
+            raise VcamFailed(
                 "開不了 OBS Virtual Camera：\n  "
                 + msg
                 + "\n→ 系統設定 → 一般 → 登入項目與延伸功能 → 相機延伸功能，打開 OBS Virtual Camera；並確認 OBS 本身沒在開虛擬攝影機。"
@@ -475,112 +525,258 @@ class Output:
                 np.copyto(self.buf, frame)
 
     def close(self):
-        if self.proc is None:
-            return
-        self.stop.set()
-        self.proc.join(timeout=3)
-        if self.proc.is_alive():
-            self.proc.kill()
-        self.shm.close()
-        self.shm.unlink()
-        self.proc = None
+        if self.proc is not None:
+            self.stop.set()
+            self.proc.join(timeout=3)
+            if self.proc.is_alive():
+                self.proc.kill()
+                self.proc.join(timeout=2)
+            self.proc = None
+        if self.shm is not None:
+            self.shm.close()
+            try:
+                self.shm.unlink()
+            except FileNotFoundError:
+                pass
+            self.shm = None
 
 
-def main():
-    ap = argparse.ArgumentParser(description="孫悟空瞬間移動虛擬鏡頭")
-    ap.add_argument("--camera-name", default=None, help="輸入鏡頭名稱的一部分，例如 iPhone、MacBook（預設自動挑有畫面的）")
-    ap.add_argument("--list-cameras", action="store_true")
-    ap.add_argument("--width", type=int, default=1280)
-    ap.add_argument("--height", type=int, default=720)
-    ap.add_argument("--fps", type=int, default=30)
-    ap.add_argument("--hold", type=float, default=0.8, help="手勢要維持幾秒才觸發")
-    ap.add_argument("--radius", type=float, default=0.9, help="指尖離眉心多近才算（以眼距為單位）")
-    ap.add_argument("--duration", type=float, default=0.9, help="消失特效長度（秒）")
-    ap.add_argument("--fx", choices=["manga", "goku", "classic"], default="manga", help="manga=漫畫集中線＋シュン！（預設）；goku=金色光暈＋衝擊波；classic=第一版")
-    ap.add_argument("--glow", choices=list(fx.PALETTES), default="gold", help="光暈顏色：gold（預設）或 blue")
-    ap.add_argument("--new-bg", action="store_true", help="啟動時重拍背景")
-    ap.add_argument("--no-virtual", action="store_true", help="只開預覽，不輸出虛擬鏡頭")
-    ap.add_argument("--no-preview", action="store_true")
-    ap.add_argument("--stats", action="store_true", help="每 3 秒印出輸出 FPS")
-    ap.add_argument("--video-file", help="測試用：用影片檔當鏡頭輸入")
-    ap.add_argument("--crop", help="配合 --video-file：x,y,w,h")
-    ap.add_argument("--bg", help="指定背景圖檔（預設 background.png）")
-    args = ap.parse_args()
+PREVIEW_WIN = "Instant Transmission (preview)"
+FX_CHOICES = ("manga", "goku", "classic")
 
-    fx.set_palette(args.glow)
-    if args.list_cameras:
-        list_cameras()
-        return
 
-    import signal
+class Control:
+    """控制模式（docs/PROTOCOL.md）：stdin 讀指令、stdout 送 `@ ` 事件。
 
-    def _quit(*_):
-        raise KeyboardInterrupt
+    事件走另一條複製出來的檔案描述子，原本的 stdout（fd 1）改接到 stderr，
+    這樣 print 與 C 函式庫的雜訊都不會混進事件流。
+    """
 
-    signal.signal(signal.SIGTERM, _quit)
-    signal.signal(signal.SIGHUP, _quit)
-    # 外部觸發：kill -USR1 <pid> 等於按 v（方便測試，或綁快捷鍵）
-    remote_toggle = [False]
-    signal.signal(signal.SIGUSR1, lambda *_: remote_toggle.__setitem__(0, True))
+    def __init__(self):
+        for st in (sys.stderr,):
+            try:
+                st.reconfigure(encoding="utf-8")
+            except (AttributeError, ValueError):
+                pass
+        self._out = os.fdopen(os.dup(1), "w", buffering=1, encoding="utf-8", errors="replace")
+        os.dup2(2, 1)
+        sys.stdout = sys.stderr
+        self._lock = threading.Lock()
+        self.quit = threading.Event()
+        self.cmds: queue.Queue = queue.Queue()
+        threading.Thread(target=self._read_stdin, daemon=True).start()
 
-    if args.video_file:
-        crop = tuple(int(v) for v in args.crop.split(",")) if args.crop else None
-        cap = FileCamera(args.video_file, crop)
-        ok, first = cap.read()
-    else:
-        cap, first = open_camera(args.camera_name, args.width, args.height)
-    print(f"📷 使用鏡頭：{cap.name}（pid {__import__('os').getpid()}）")
-    H, W = first.shape[:2]
-    if (W, H) != (args.width, args.height):
-        print(f"ℹ️  鏡頭實際解析度 {W}x{H}，輸出會縮放成 {args.width}x{args.height}")
-    W, H = args.width, args.height
-    show = not args.no_preview
+    def emit(self, event: str, **fields):
+        # ensure_ascii：不管外殼給的 locale 是什麼，事件行都是純 ASCII，不會編碼出錯
+        line = "@ " + json.dumps({"event": event, **fields}, ensure_ascii=True)
+        with self._lock:
+            try:
+                self._out.write(line + "\n")
+                self._out.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                self.quit.set()  # 外殼讀不到事件了，等同外殼已死
 
-    if args.bg:
-        bg = cv2.resize(cv2.imread(args.bg), (W, H))
-    elif DEFAULT_BG.exists() and not args.new_bg:
-        bg = cv2.resize(cv2.imread(str(DEFAULT_BG)), (W, H))
-        print(f"🖼  使用既有背景 {DEFAULT_BG}（按 b 或 --new-bg 重拍）")
-    else:
-        bg = cv2.resize(capture_background(cap, 5, show), (W, H))
+    def error(self, code: str, msg: str):
+        self.emit("error", code=code, msg=msg)
 
-    det = Detector(args.hold, args.radius)
-    seg = Segmenter()
-    out = Output(W, H, args.fps, not args.no_virtual, first_frame=cv2.resize(first, (W, H)))
-    rng = np.random.default_rng()
-
-    gone = False
-    anim = None  # (start_time, direction 'out'|'in')
-    bg_use, gain_for = bg, None  # 曝光校正後的背景
-    anchor, anchor_for = None, None  # 動畫鎖定的人物位置
-    stat_n, stat_t = 0, time.time()
-    debug = False
-    det_every = 2  # 每兩幀偵測一次省 CPU
-    n = 0
-    progress = 0.0
-    if isinstance(cap, FileCamera):  # 模型載入花的時間不要吃掉影片開頭
-        cap.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-        cap.t0 = None
-    print("🫵  兩指併攏放眉心 → 瞬間移動。再做一次 → 回來。按 v 手動切換、b 重拍背景、q 離開。")
-    try:
+    def drain(self) -> list:
+        out = []
         while True:
+            try:
+                out.append(self.cmds.get_nowait())
+            except queue.Empty:
+                return out
+
+    def _read_stdin(self):
+        # 直接 os.read(0)：不用帶鎖的 sys.stdin，直譯器結束時不會跟這條 daemon 執行緒互卡
+        buf = b""
+        while True:
+            try:
+                chunk = os.read(0, 4096)
+            except OSError:
+                chunk = b""
+            if not chunk:
+                break
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                self._handle(line.decode("utf-8", "replace"))
+        if buf.strip():
+            self._handle(buf.decode("utf-8", "replace"))
+        self.quit.set()  # stdin EOF＝外殼結束
+
+    def _handle(self, line: str):
+        parts = line.split()
+        if not parts:
+            return
+        c = parts[0]
+        if c == "quit" and len(parts) == 1:
+            self.quit.set()
+        elif c in ("toggle", "rebg") and len(parts) == 1:
+            self.cmds.put((c,))
+        elif c == "preview" and len(parts) == 2 and parts[1] in ("on", "off"):
+            self.cmds.put(("preview", parts[1] == "on"))
+        elif c == "fx" and len(parts) == 2 and parts[1] in FX_CHOICES:
+            self.cmds.put(("fx", parts[1]))
+        else:
+            self.error("bad_command", f"不認得的指令：{' '.join(parts)}")
+
+
+def _load_bg(path, w, h):
+    img = cv2.imread(str(path)) if path else None
+    return None if img is None else cv2.resize(img, (w, h))
+
+
+def _close_preview():
+    """真的把預覽視窗關掉：destroyWindow 之後要讓事件迴圈多跑幾輪，視窗才會在畫面上消失。"""
+    try:
+        cv2.destroyWindow(PREVIEW_WIN)
+    except cv2.error:
+        pass
+    for _ in range(5):
+        cv2.waitKey(1)
+
+
+def run_engine(args, ctl: Control | None, remote_toggle) -> None:
+    """主流程。ctl 為 None＝CLI 版（行為與加入控制模式前相同）。"""
+    bg_path = (Path(args.data_dir).expanduser() / "background.png") if args.data_dir else DEFAULT_BG
+    if ctl:
+        bg_path.parent.mkdir(parents=True, exist_ok=True)
+        if not args.no_virtual:
+            _kill_stale_worker(protect_live=True)  # 有別的引擎在用虛擬鏡頭 → VcamBusy，什麼都不動
+
+    def emit(event, **fields):
+        if ctl:
+            ctl.emit(event, **fields)
+
+    cap = out = None
+    try:
+        if args.video_file:
+            crop = tuple(int(v) for v in args.crop.split(",")) if args.crop else None
+            cap = FileCamera(args.video_file, crop)
+            first = cap.read()[1] if cap.cap.isOpened() else None
+            if first is None:
+                raise NoCamera(f"讀不到影片檔 {args.video_file}")
+        else:
+            cap, first = open_camera(args.camera_name, args.width, args.height)
+        print(f"📷 使用鏡頭：{cap.name}（pid {os.getpid()}）")
+        H, W = first.shape[:2]
+        if (W, H) != (args.width, args.height):
+            print(f"ℹ️  鏡頭實際解析度 {W}x{H}，輸出會縮放成 {args.width}x{args.height}")
+        W, H = args.width, args.height
+        show = args.preview if ctl else not args.no_preview
+        if args.no_preview:
+            show = False
+
+        bg = None
+        if args.bg:
+            bg = cv2.resize(cv2.imread(args.bg), (W, H))
+        elif bg_path.exists() and (ctl or not args.new_bg):
+            bg = _load_bg(bg_path, W, H)
+            if bg is not None:
+                print(f"🖼  使用既有背景 {bg_path}（按 b 或 --new-bg 重拍）")
+        if bg is None and not ctl:
+            bg = cv2.resize(capture_background(cap, 5, show, bg_path), (W, H))
+        # 控制模式沒有背景：bg 維持 None，等外殼送 rebg
+
+        det = Detector(args.hold, args.radius)
+        seg = Segmenter()
+        out = Output(W, H, args.fps, not args.no_virtual, first_frame=cv2.resize(first, (W, H)), protect_live=bool(ctl))
+        rng = np.random.default_rng()
+
+        gone = False
+        anim = None  # (start_time, direction 'out'|'in')
+        bg_use, gain_for = bg, None  # 曝光校正後的背景
+        anchor, anchor_for = None, None  # 動畫鎖定的人物位置
+        stat_n, stat_t = 0, time.time()
+        debug = False
+        det_every = 2  # 每兩幀偵測一次省 CPU
+        n = 0
+        progress = 0.0
+        rebg = None  # 控制模式的非阻塞重拍：{"t0", "n", "frames"}
+        pending: list = []  # 預覽視窗按鍵轉成的指令（控制模式），下一輪迴圈處理
+        last_state = None
+        last_ok = time.time()
+        stalled = False
+        if isinstance(cap, FileCamera):  # 模型載入花的時間不要吃掉影片開頭
+            cap.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            cap.t0 = None
+        emit("ready", camera=cap.name, pid=os.getpid(), has_bg=bg is not None, fx=args.fx)
+        if ctl and bg is None:
+            emit("need_bg")
+        print("🫵  兩指併攏放眉心 → 瞬間移動。再做一次 → 回來。按 v 手動切換、b 重拍背景、q 離開。")
+        while True:
+            now = time.time()
+            if ctl:
+                if ctl.quit.is_set():
+                    break
+                pending += ctl.drain()
+                for c in pending:
+                    if c[0] == "toggle":
+                        if rebg is not None:
+                            pass  # 倒數拍背景時不消失
+                        elif bg is None:
+                            ctl.error("no_bg", "還沒有背景圖，請先重拍背景")
+                        elif anim is None:
+                            remote_toggle[0] = True
+                    elif c[0] == "rebg":
+                        if rebg is None:
+                            rebg = {"t0": now, "n": 6, "frames": []}
+                            anim, gone, remote_toggle[0] = None, False, False
+                    elif c[0] == "preview":
+                        if c[1]:
+                            show = True
+                        else:
+                            show = False
+                            _close_preview()
+                        ctl.emit("preview", on=c[1])
+                    elif c[0] == "fx":
+                        args.fx = c[1]
+                        ctl.emit("fx", fx=c[1])
+                pending = []
             ok, frame = cap.read()
             if not ok:
+                if ctl and not stalled and time.time() - last_ok > 5:
+                    stalled = True
+                    ctl.error("no_frames", "鏡頭超過 5 秒沒有畫面")
                 continue
-            frame = cv2.resize(frame, (W, H))
             now = time.time()
+            last_ok = now
+            if stalled:
+                stalled, last_state = False, None  # 恢復後重送目前狀態
+            raw = frame
+            frame = cv2.resize(frame, (W, H))
             n += 1
             try:
+                if rebg is not None:
+                    el = now - rebg["t0"]
+                    if el < 5:
+                        left = 5 - int(el)
+                        if left != rebg["n"]:
+                            rebg["n"] = left
+                            ctl.emit("countdown", n=left)
+                    else:
+                        rebg["frames"].append(raw)
+                        if len(rebg["frames"]) >= 20:
+                            img = np.median(np.stack(rebg["frames"]), axis=0).astype(np.uint8)
+                            rebg = None
+                            if cv2.imwrite(str(bg_path), img):
+                                bg = cv2.resize(img, (W, H))
+                                bg_use, gain_for = bg, None
+                                ctl.emit("bg_saved", path=str(bg_path))
+                            else:
+                                ctl.error("bg_save_failed", f"背景圖存不進 {bg_path}")
                 fire = False
                 if remote_toggle[0] and anim is None:
                     remote_toggle[0] = False
-                    fire = True
-                if anim is None and n % det_every == 0:
+                    fire = bg is not None and rebg is None  # 沒背景（控制模式）或重拍中不消失
+                if anim is None and n % det_every == 0 and bg is not None and rebg is None:
                     small = cv2.cvtColor(cv2.resize(frame, (640, int(640 * H / W))), cv2.COLOR_BGR2RGB)
                     g_fire, progress = det.update(small, now)
                     fire = fire or g_fire
                 if fire:
                     anim = (now, "in" if gone else "out")
+                    progress = 0.0  # 集氣結束，免得動畫後殘留的進度讓畫面多閃一幀光暈
                     print(("⚡ 瞬間移動！" if not gone else "⚡ 回來了！") + f" t={now:.2f}", flush=True)
 
                 if anim is not None:
@@ -610,7 +806,7 @@ def main():
                         anim = None
                 elif gone:
                     composed = bg_use
-                elif progress > 0.05 and args.fx != "classic":
+                elif progress > 0.05 and args.fx != "classic" and rebg is None:
                     # 集氣：撐住手勢期間身體發光（會議裡看得到）
                     mask = seg.mask(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), (W, H))
                     composed = fx.aura(frame, mask, progress, now) if args.fx == "goku" else fx_manga.charge(frame, mask, progress, n)
@@ -621,6 +817,18 @@ def main():
                 composed, anim, gone = frame, None, False
 
             out.send(composed)
+            if ctl:
+                if anim is not None:
+                    state = "vanishing" if anim[1] == "out" else "returning"
+                elif gone:
+                    state = "gone"
+                elif progress > 0.05 and args.fx != "classic" and rebg is None:
+                    state = "charging"
+                else:
+                    state = "live"
+                if state != last_state:
+                    last_state = state
+                    ctl.emit("state", state=state)
             if args.stats:
                 stat_n += 1
                 if now - stat_t >= 3:
@@ -632,26 +840,114 @@ def main():
                 if debug:
                     d = det.st.debug
                     cv2.putText(view, f"{d} hold={progress:.2f} gone={gone}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+                if rebg is not None:
+                    msg = f"Leave the frame: {max(0, 5 - (now - rebg['t0'])):0.1f}s" if now - rebg["t0"] < 5 else "Capturing..."
+                    cv2.putText(view, msg, (40, 80), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (0, 255, 255), 4)
                 if progress > 0 and anim is None:
                     cv2.rectangle(view, (0, H - 8), (int(W * progress), H), (0, 200, 255), -1)
-                cv2.imshow("Instant Transmission (preview)", view)
+                cv2.imshow(PREVIEW_WIN, view)
                 key = cv2.waitKey(1) & 0xFF
-                if key == ord("q"):
+                if key == ord("q") and not ctl:
                     break
                 if key == ord("d"):
                     debug = not debug
-                if key == ord("v") and anim is None:
-                    anim = (now, "in" if gone else "out")
+                if key == ord("v"):
+                    if ctl:
+                        pending.append(("toggle",))
+                    elif anim is None:
+                        anim = (now, "in" if gone else "out")
                 if key == ord("b"):
-                    bg = cv2.resize(capture_background(cap, 5, show), (W, H))
-                    bg_use, gain_for = bg, None
-    except KeyboardInterrupt:
-        pass
+                    if ctl:
+                        pending.append(("rebg",))
+                    else:
+                        bg = cv2.resize(capture_background(cap, 5, show, bg_path), (W, H))
+                        bg_use, gain_for = bg, None
     finally:
-        out.close()
-        cap.release()
+        if out is not None:
+            out.close()
+        if cap is not None:
+            cap.release()
         cv2.destroyAllWindows()
 
 
+def main() -> int:
+    ap = argparse.ArgumentParser(description="孫悟空瞬間移動虛擬鏡頭")
+    ap.add_argument("--camera-name", default=None, help="輸入鏡頭名稱的一部分，例如 iPhone、MacBook（預設自動挑有畫面的）")
+    ap.add_argument("--list-cameras", action="store_true")
+    ap.add_argument("--width", type=int, default=1280)
+    ap.add_argument("--height", type=int, default=720)
+    ap.add_argument("--fps", type=int, default=30)
+    ap.add_argument("--hold", type=float, default=0.8, help="手勢要維持幾秒才觸發")
+    ap.add_argument("--radius", type=float, default=0.9, help="指尖離眉心多近才算（以眼距為單位）")
+    ap.add_argument("--duration", type=float, default=0.9, help="消失特效長度（秒）")
+    ap.add_argument("--fx", choices=list(FX_CHOICES), default="manga", help="manga=漫畫集中線＋シュン！（預設）；goku=金色光暈＋衝擊波；classic=第一版")
+    ap.add_argument("--glow", choices=list(fx.PALETTES), default="gold", help="光暈顏色：gold（預設）或 blue")
+    ap.add_argument("--new-bg", action="store_true", help="啟動時重拍背景")
+    ap.add_argument("--no-virtual", action="store_true", help="只開預覽，不輸出虛擬鏡頭")
+    ap.add_argument("--no-preview", action="store_true")
+    ap.add_argument("--stats", action="store_true", help="每 3 秒印出輸出 FPS")
+    ap.add_argument("--video-file", help="測試用：用影片檔當鏡頭輸入")
+    ap.add_argument("--crop", help="配合 --video-file：x,y,w,h")
+    ap.add_argument("--bg", help="指定背景圖檔（預設 background.png）")
+    ap.add_argument("--control", action="store_true", help="控制模式：stdin 收指令、stdout 送 @ 事件（見 docs/PROTOCOL.md）")
+    ap.add_argument("--data-dir", help="background.png 的讀寫資料夾（預設：程式所在資料夾）")
+    ap.add_argument("--preview", action="store_true", help="控制模式下一開始就顯示預覽視窗")
+    args = ap.parse_args()
+
+    fx.set_palette(args.glow)
+    if args.list_cameras:
+        list_cameras()
+        return 0
+
+    import signal
+
+    quitting = [False]
+
+    def _quit(*_):
+        if quitting[0]:
+            return  # 已經在收尾，重複的訊號不再打斷清理
+        quitting[0] = True
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _quit)
+    signal.signal(signal.SIGHUP, _quit)
+    # 外部觸發：kill -USR1 <pid> 等於按 v（方便測試，或綁快捷鍵）
+    remote_toggle = [False]
+    signal.signal(signal.SIGUSR1, lambda *_: remote_toggle.__setitem__(0, True))
+
+    ctl = Control() if args.control else None
+    if ctl is None:
+        try:
+            run_engine(args, None, remote_toggle)
+        except KeyboardInterrupt:
+            pass
+        except (NoCamera, VcamFailed) as e:
+            sys.exit(str(e))
+        return 0
+
+    code = 0
+    try:
+        run_engine(args, ctl, remote_toggle)
+    except KeyboardInterrupt:
+        pass
+    except NoCamera as e:
+        ctl.error("no_camera", str(e))
+        code = 2
+    except VcamBusy as e:
+        ctl.error("vcam_busy", str(e))
+        code = 3
+    except VcamFailed as e:
+        ctl.error("vcam_failed", str(e))
+        code = 3
+    except Exception as e:  # noqa: BLE001
+        import traceback
+
+        traceback.print_exc()
+        ctl.error("internal", f"引擎內部錯誤：{e}")
+        code = 1
+    ctl.emit("bye")
+    return code
+
+
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
