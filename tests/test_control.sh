@@ -53,7 +53,7 @@ if waitlog '"ready"' $TMP/ev.log 240; then
   waitlog bg_saved $TMP/ev.log 120 || fail "沒等到 bg_saved"
   echo quit >&3; exec 3>&-
   wait $E; [[ $? -eq 0 ]] && ok "quit → exit 0" || fail "quit 後 exit code 非 0"
-  command grep -q "leaked semaphore" $TMP/err.log && fail "quit 後 stderr 有 leaked semaphore 警告" || ok "quit 後沒有 leaked semaphore 警告"
+  leaked_sem $TMP/err.log && fail "quit 後 stderr 有 leaked semaphore 警告" || ok "quit 後沒有 leaked semaphore 警告"
 else
   fail "引擎沒有 ready"; exec 3>&-
 fi
@@ -76,7 +76,7 @@ if waitlog_cmd vcam_locked 240 && sleep 2; then
   kill -0 $F 2>/dev/null && ok "一秒後仍活著（虛擬鏡頭子程序沒被殺）" || fail "第一個引擎後來掛了"
   command grep -c "沒有畫面\|Traceback" $TMP/first.log | command grep -qx 0 && ok "第一個引擎沒有錯誤輸出" || fail "第一個引擎有錯誤輸出"
   kill -TERM $F; wait $F 2>/dev/null  # 背景工作的 SIGINT 在非互動 shell 會被忽略，所以用 SIGTERM
-  command grep -q "leaked semaphore" $TMP/first.log && fail "CLI 引擎 SIGTERM 後有 leaked semaphore 警告" || ok "CLI 引擎 SIGTERM 後沒有 leaked semaphore 警告"
+  leaked_sem $TMP/first.log && fail "CLI 引擎 SIGTERM 後有 leaked semaphore 警告" || ok "CLI 引擎 SIGTERM 後沒有 leaked semaphore 警告"
 else
   fail "第一個（CLI）引擎沒起來"
   kill -TERM $F 2>/dev/null; wait $F 2>/dev/null
@@ -112,7 +112,7 @@ if waitlog '"ready"' $TMP/ev7.log 240 && waitlog "虛擬鏡頭輸出中" $TMP/er
         [[ $RC -eq 3 ]] && ok "worker 被 kill -9 → exit 3" || fail "worker 被 kill -9 後 exit $RC（預期 3）"
         (( DT < 3.0 )) && ok "kill -9 到引擎結束 ${DT[1,4]} 秒（< 3）" || fail "kill -9 到引擎結束 ${DT[1,4]} 秒（預期 < 3）"
         [[ "$(tail -1 $TMP/ev7.log)" == *'"bye"'* ]] && ok "最後一行是 bye" || fail "最後一行不是 bye"
-        command grep -q "leaked semaphore" $TMP/err7.log && fail "vcam_failed 收尾有 leaked semaphore 警告" || ok "vcam_failed 收尾沒有 leaked semaphore 警告"
+        leaked_sem $TMP/err7.log && fail "vcam_failed 收尾有 leaked semaphore 警告" || ok "vcam_failed 收尾沒有 leaked semaphore 警告"
       fi
     else fail "worker 被 kill -9 後 3 秒內沒有 vcam_failed"; fi
   else fail "讀不到虛擬鏡頭子程序 pid（鎖檔內容：$WPID）"; fi

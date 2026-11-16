@@ -58,6 +58,10 @@ waitlog_cmd() {
   return 1
 }
 
+# leaked_sem <log>：引擎結束後 log 裡有沒有 resource_tracker 的 "leaked semaphore" 警告（有＝回 0）。
+# 警告是 resource_tracker 子程序在引擎結束「之後」讀到 EOF 才寫的，`wait` 引擎一回來就 grep 會偶爾漏抓（誤判 PASS），先等一下。
+leaked_sem() { sleep 0.5; command grep -q "leaked semaphore" "$1"; }
+
 # count_lines [-E] <pattern> <file>：file 裡符合 pattern 的行數（沒有檔案或沒有符合都印 0）
 count_lines() { local n opt=--; [[ $1 == -E ]] && { opt=-E; shift; }; n=$(command grep -c $opt "$1" "$2" 2>/dev/null); echo ${n:-0}; }
 
