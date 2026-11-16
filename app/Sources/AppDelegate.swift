@@ -427,8 +427,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "error":
             handleError(code: ev["code"] as? String ?? "", msg: ev["msg"] as? String ?? "")
             return  // 需要更新畫面的分支自己 refresh
+        case "fx", "preview":
+            // 引擎確認收到：外殼狀態已在送指令時更新，這裡只留測試用記錄（沒設 IT_TEST_STATUS 時不做事）
+            TestHooks.log("EVENT \(name) \(ev["fx"] ?? ev["on"] ?? "")")
+            return
         default:
-            return  // fx / preview / bye：只是確認，外殼狀態已在送指令時更新
+            return  // bye：只是確認
         }
         refresh()
     }

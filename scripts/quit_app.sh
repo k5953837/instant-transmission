@@ -24,8 +24,12 @@ wait_gone() {
 
 [[ -z "$(pids)" ]] && exit 0
 echo "結束正在執行的 $EXE"
-osascript -e "tell application id \"$BUNDLE_ID\" to quit" >/dev/null 2>&1 || true
+# osascript 放背景：App 的選單開著時（選單追蹤迴圈不處理 Apple Event）它會一直卡著不返回（實測超過 2 分鐘），不能讓它拖長「最多等 8 秒」
+osascript -e "tell application id \"$BUNDLE_ID\" to quit" >/dev/null 2>&1 &
+OSA_PID=$!
 if ! wait_gone 8; then
+  kill "$OSA_PID" 2>/dev/null || true
+  wait "$OSA_PID" 2>/dev/null || true   # 收掉背景工作，免得 bash 在輸出裡印 Terminated
   echo "8 秒內沒結束，改送 SIGTERM"
   pids | xargs kill -TERM 2>/dev/null || true
   if ! wait_gone 12; then

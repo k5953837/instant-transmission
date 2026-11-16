@@ -42,9 +42,14 @@ waitlog() { poll $3 ${4:-0.25} command grep -q -- "$1" "$2"; }
 FAILS=0
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1${2:+ — $2}"; FAILS=$((FAILS + 1)); }
-# finish <全過時印的字> <有失敗時印的字>：印結論並以對應的結束碼離開
+# skip <名稱> [原因]：這個案例在目前環境下驗不到（不是通過也不是失敗），只計入 SKIPS 並在 finish 的結論後面列出數量
+SKIPS=0
+skip() { echo "SKIP $1${2:+ — $2}"; SKIPS=$((SKIPS + 1)); }
+# finish <全過時印的字> <有失敗時印的字>：印結論並以對應的結束碼離開（有略過的案例時，全過的結論後面附上略過數）
 finish() {
-  if ((FAILS == 0)); then echo "$1"; else echo "$2"; exit 1; fi
+  local note=""
+  ((SKIPS)) && note="（$SKIPS SKIP）"
+  if ((FAILS == 0)); then echo "$1$note"; else echo "$2$note"; exit 1; fi
 }
 
 # 虛擬鏡頭子程序的鎖檔路徑：從 vcam_worker.py 讀，不另外寫死（路徑改了這裡跟著變，不會變成「永遠沒人用」）。
@@ -71,3 +76,43 @@ count_lines() { local n opt=--; [[ $1 == -E ]] && { opt=-E; shift; }; n=$(comman
 
 # bundle_pids <執行檔路徑前綴>：命令列含該路徑的行程 pid（pgrep -f 比對整條命令列，含 multiprocessing 子程序）
 bundle_pids() { pgrep -f -- "$1" 2>/dev/null || true; }
+
+# ---------- 已安裝 App 的測試共用（e2e_app.sh、e2e_menu.sh）：呼叫端先設好 APP_BIN、ENGINE_PATH ----------
+app_pids() { bundle_pids "$APP_BIN"; }
+engine_pids() { bundle_pids "$ENGINE_PATH"; }
+has_app() { [[ -n "$(app_pids)" ]]; }
+no_app() { [[ -z "$(app_pids)" ]]; }
+no_engine() { [[ -z "$(engine_pids)" ]]; }
+lock_free() { ! vcam_locked; }
+
+# 狀態檔（IT_TEST_STATUS，路徑放在 $STATUS）的查詢。charging（集氣中，手勢進度的閃動）不算狀態切換：它會在 live／gone 之間隨手勢進度冒出來
+state_events() { count_lines -E "^EVENT state (vanishing|gone|returning|live)$" "$STATUS"; }
+state_count() { count_lines "^EVENT state $1\$" "$STATUS"; }
+last_state() { command grep -E '^EVENT state (vanishing|gone|returning|live)$' "$STATUS" | tail -1 | awk '{print $3}'; }
+last_is() { [[ "$(last_state)" == "$1" ]]; }
+count_above() { (( $(state_count "$1") > $2 )); }
+# wait_last <state> <逾時秒>：等最後一個狀態事件變成 state
+wait_last() { poll $(( $2 * 4 )) 0.25 last_is "$1"; }
+# wait_count <state> <大於這個數> <逾時秒>：等某狀態事件的累計次數超過 base
+wait_count() { poll $(( $3 * 4 )) 0.25 count_above "$1" "$2"; }
+# grab_stable <want> <out.jpg>：讀回一張，且讀回前後狀態沒有變動、最後狀態就是 want 才算數（回 0）
+grab_stable() {
+  local n0 n1
+  n0=$(state_events)
+  grab "$2" || return 1
+  n1=$(state_events)
+  [[ $n0 == $n1 && "$(last_state)" == "$1" ]]
+}
+
+# System Events：選單列圖示、前景程式、螢幕鎖定
+menubar_items() {
+  osascript -e 'tell application "System Events" to tell process "瞬間移動" to count of menu bar items of menu bar 1' 2>/dev/null
+}
+menubar_ready() { local n; n=$(menubar_items); (( ${n:-0} >= 1 )); }
+front_app() { osascript -e 'tell application "System Events" to get name of first process whose frontmost is true' 2>/dev/null; }
+screen_locked() { ioreg -n Root -d1 -a | plutil -p - 2>/dev/null | command grep -q '"CGSSessionScreenIsLocked" => true'; }
+finder_front() { [[ "$(front_app)" == Finder ]]; }
+# menu_cancel：把選單列圖示的選單關掉（開著的選單會擋住 App 的結束事件）；選單本來就是關的也沒關係
+menu_cancel() {
+  osascript -e 'tell application "System Events" to tell process "瞬間移動" to perform action "AXCancel" of menu 1 of menu bar item 1 of menu bar 1' >/dev/null 2>&1
+}

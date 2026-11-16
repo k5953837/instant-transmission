@@ -3,7 +3,7 @@
 # 內建引擎用影片檔當鏡頭（不需要相機權限），經 OBS Virtual Camera 讀回畫面。
 # 用法：tests/e2e_app.sh <reel.mp4>      （先跑 scripts/build_app.sh；測試期間不要用 OBS Virtual Camera）
 # 環境變數：E2E_PLATE_BGR="b g r"  背景板顏色（預設綠色 "40 170 40"）；故意設成非綠色可看 b／c 變紅。
-# 案例：a 啟動／選單列圖示／實際輸出  b 真手勢消失  c 真熱鍵切換  d 選單「結束」  e 外殼被 kill -9  f 記錄檔乾淨
+# 案例：a 啟動／選單列圖示／實際輸出  b 真手勢消失  c 真熱鍵切換（螢幕鎖定時 SKIP）  d 選單「結束」  e 外殼被 kill -9  f 記錄檔乾淨
 # 不碰真的資料夾（IT_DATA_DIR）與登入項目；結束時收掉自己開的 App 與引擎、刪暫存。
 cd "${0:A:h}/.."
 source tests/lib.sh
@@ -22,13 +22,10 @@ DATA="$TMP/data"
 STATUS="$TMP/status"
 UP=0
 
-app_pids() { bundle_pids "$APP_BIN"; }
-engine_pids() { bundle_pids "$ENGINE_PATH"; }
-has_app() { [[ -n "$(app_pids)" ]]; }
-
 OWNED=0   # 事前檢查通過後才設 1：檢查沒過（使用者自己的 App／引擎在跑）時，清理絕不能去結束它們
 cleanup() {
   ((OWNED)) || { rm -rf "$TMP"; return; }
+  has_app && menu_cancel   # 選單若還開著，quit 的 Apple Event 會被擋住
   # 這個 App 是本測試開的（事前檢查保證測試開始時沒有任何實例），所以 --kill 只會收到自己的
   scripts/quit_app.sh "$BUNDLE_ID" "$APP_BIN" --kill >/dev/null 2>&1
   # 事前檢查保證測試開始時沒有任何包內引擎，所以現在剩下的都是這次測試留下的
@@ -63,41 +60,9 @@ launch_app() { # 用 LaunchServices 開（與使用者雙擊相同）；$STATUS 
        --env "IT_ENGINE_ARGS=--video-file $TMP/reel.mp4 --crop $CROP --hold 0.4" "$APP"
 }
 wait_running() { waitlog "^PHASE running" "$STATUS" ${1:-120}; }   # 每 0.25 秒一次
-# charging（集氣中，手勢進度的閃動）不算狀態切換：它會在 live／gone 之間隨手勢進度冒出來
-state_events() { count_lines -E "^EVENT state (vanishing|gone|returning|live)$" "$STATUS"; }
-state_count() { count_lines "^EVENT state $1\$" "$STATUS"; }
-last_state() { command grep -E '^EVENT state (vanishing|gone|returning|live)$' "$STATUS" | tail -1 | awk '{print $3}'; }
-last_is() { [[ "$(last_state)" == "$1" ]]; }
-count_above() { (( $(state_count "$1") > $2 )); }
-# wait_last <state> <逾時秒>：等最後一個狀態事件變成 state
-wait_last() { poll $(( $2 * 4 )) 0.25 last_is "$1"; }
-# wait_count <state> <大於這個數> <逾時秒>：等某狀態事件的累計次數超過 base
-wait_count() { poll $(( $3 * 4 )) 0.25 count_above "$1" "$2"; }
-# grab_stable <want> <out.jpg>：讀回一張，且讀回前後狀態沒有變動、最後狀態就是 want 才算數（回 0）
-grab_stable() {
-  local n0 n1
-  n0=$(state_events)
-  grab "$2" || return 1
-  n1=$(state_events)
-  [[ $n0 == $n1 && "$(last_state)" == "$1" ]]
-}
-menubar_items() {
-  osascript -e 'tell application "System Events" to tell process "瞬間移動" to count of menu bar items of menu bar 1' 2>/dev/null
-}
-menubar_ready() { local n; n=$(menubar_items); (( ${n:-0} >= 1 )); }
-front_app() { osascript -e 'tell application "System Events" to get name of first process whose frontmost is true' 2>/dev/null; }
-screen_locked() { ioreg -n Root -d1 -a | plutil -p - 2>/dev/null | command grep -q '"CGSSessionScreenIsLocked" => true'; }
-finder_front() { [[ "$(front_app)" == Finder ]]; }
-FRONT_NOTE=""
 hotkey() { # 真的按 ⌃⌥⌘T（key code 17 = T），Finder 在最前面
-  # 螢幕鎖定時 loginwindow 是最前面，任何程式都搶不到前景（等它只是白白花時間，而熱鍵要在影片兩次手勢之間約 18 秒的安靜時段內按完）；
-  # 熱鍵是 Carbon 全域熱鍵，鎖定中仍會送達，但「Finder 在前面」這個條件驗不到，會寫在結果上。
-  if [[ -n $SCREEN_LOCKED ]]; then
-    FRONT_NOTE="；注意：螢幕鎖定中，Finder 前景這個條件沒有驗證到"
-  else
-    osascript -e 'tell application "Finder" to activate' >/dev/null 2>&1
-    poll 20 0.1 finder_front || return 1
-  fi
+  osascript -e 'tell application "Finder" to activate' >/dev/null 2>&1
+  poll 20 0.1 finder_front || return 1
   osascript -e 'tell application "System Events" to key code 17 using {control down, option down, command down}'
 }
 click_quit() { # 真的點選單列圖示 → 選單項目「結束」
@@ -111,9 +76,6 @@ tell application "System Events"
 end tell
 OSA
 }
-no_app() { [[ -z "$(app_pids)" ]]; }
-no_engine() { [[ -z "$(engine_pids)" ]]; }
-lock_free() { ! vcam_locked; }
 
 # ---------- a ----------
 case_a() {
@@ -161,7 +123,9 @@ case_b() {
 case_c() {
   ((UP)) || { fail "c 真熱鍵：前置失敗（App 沒起來）"; return; }
   local attempt base ok=0 why="" tried="" BGR1 BGR2
-  SCREEN_LOCKED=""; screen_locked && SCREEN_LOCKED=1
+  # 螢幕鎖定時 loginwindow 是最前面，系統不會把按鍵交給熱鍵（實測：鎖定中連按 6 次 ⌃⌥⌘T，App 沒有任何狀態變化），
+  # 按了也是白按：這個案例驗不到，略過（不算通過也不算失敗）。
+  if screen_locked; then skip "c 真熱鍵" "（螢幕鎖定：系統不會把按鍵交給熱鍵）"; return; fi
   for attempt in 1 2 3; do
     ((attempt > 1)) && tried="$tried [第 $((attempt - 1)) 次：$why]"
     base=$(state_count returning)
@@ -183,7 +147,7 @@ case_c() {
     if BGR2=$(is_green "$TMP/c2.jpg" 2>&1); then why="熱鍵回來後讀回仍是背景板 $BGR2"; ok=-1; break; fi
     ok=1; why="消失 $BGR1、回來 $BGR2"; break
   done
-  ((ok == 1)) && pass "c 真熱鍵：按 ⌃⌥⌘T → 消失（綠）→ 再按回來（真實畫面）（$why）$FRONT_NOTE" || fail "c 真熱鍵" "$why$tried"
+  ((ok == 1)) && pass "c 真熱鍵：按 ⌃⌥⌘T → 消失（綠）→ 再按回來（真實畫面）（$why）" || fail "c 真熱鍵" "$why$tried"
 }
 
 # ---------- d ----------
