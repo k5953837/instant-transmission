@@ -33,9 +33,9 @@ trap cleanup EXIT
 
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1${2:+ — $2}"; FAILS=$((FAILS + 1)); }
-check() { # check <描述> <條件指令…>
-    local desc="$1"; shift
-    if "$@"; then pass "$desc"; else fail "$desc"; fi
+check() { # check <描述> <失敗時才顯示的細節（可空字串）> <條件指令…>
+    local desc="$1" detail="$2"; shift 2
+    if "$@"; then pass "$desc"; else fail "$desc" "$detail"; fi
 }
 
 alive() { # alive <pid>：殭屍不算活著
@@ -114,11 +114,11 @@ case_a() { # 啟動中按停止，遲到的 ready 不能把狀態拉回執行中
     ctl stop
     wait_phase standby 8 || fail "a 前置：沒回到待命" "$(status_last)"
     sleep 2.5                                   # 讓遲到的 ready（約第 2 秒送出）有機會作怪
-    if [[ "$(phase)" == standby ]] && ! history_has '^PHASE running' && [[ "$(engines)" == 0 ]]; then
-        pass "a 啟動中停止：ready 到了仍是待命、沒有引擎"
-    else
-        fail "a 啟動中停止：ready 到了仍是待命、沒有引擎" "最後=$(status_last) 引擎數=$(engines) 曾 running=$(history_has '^PHASE running' && echo 是 || echo 否)"
-    fi
+    local ok=0
+    [[ "$(phase)" == standby ]] && ! history_has '^PHASE running' && [[ "$(engines)" == 0 ]] && ok=1
+    check "a 啟動中停止：ready 到了仍是待命、沒有引擎" \
+        "最後=$(status_last) 引擎數=$(engines) 曾 running=$(history_has '^PHASE running' && echo 是 || echo 否)" \
+        [ "$ok" = 1 ]
     end_case
 }
 
@@ -129,16 +129,13 @@ case_b() { # 致命錯誤後立刻重新開始（舊引擎結束得很快／很�
         launch_shell
         wait_phase error 5 || fail "b($delay) 前置：沒進入錯誤" "$(status_last)"
         ctl start
+        local ok=0
         if wait_phase running 12; then
             sleep 2.5                           # 舊引擎的遲到結束事件若會誤傷新的一次，這段時間內會出現
-            if [[ "$(phase)" == running && "$(engines)" == 1 ]]; then
-                pass "b 錯誤後立刻重新開始（舊引擎結束延遲 ${delay}s）：新引擎執行中、剛好一個引擎"
-            else
-                fail "b 錯誤後立刻重新開始（舊引擎結束延遲 ${delay}s）" "最後=$(status_last) 引擎數=$(engines)"
-            fi
-        else
-            fail "b 錯誤後立刻重新開始（舊引擎結束延遲 ${delay}s）：沒進入執行中" "最後=$(status_last) 引擎數=$(engines)"
+            [[ "$(phase)" == running && "$(engines)" == 1 ]] && ok=1
         fi
+        check "b 錯誤後立刻重新開始（舊引擎結束延遲 ${delay}s）：新引擎執行中、剛好一個引擎" \
+            "最後=$(status_last) 引擎數=$(engines)" [ "$ok" = 1 ]
         end_case
     done
 }
@@ -156,7 +153,7 @@ case_c() { # 換鏡頭（停止後重啟）途中立刻結束：不得再啟動�
     [[ "$(engines)" == 0 ]] || { ok=0; why="$why 殘留引擎 $(engines);"; }
     [[ "$(count_lines 'EVENT obs_quit_invoked' "$STATUS")" == "$obs_before" ]] || { ok=0; why="$why 結束途中又走了 OBS 路徑;"; }
     [[ "$(count_lines '^ARGS ' "$MOCK_LOG")" == 1 ]] || { ok=0; why="$why 引擎被啟動了 $(count_lines '^ARGS ' "$MOCK_LOG") 次;"; }
-    ((ok)) && pass "c 換鏡頭後立刻結束：外殼結束、零引擎、沒有再開引擎／碰 OBS" || fail "c 換鏡頭後立刻結束" "$why"
+    check "c 換鏡頭後立刻結束：外殼結束、零引擎、沒有再開引擎／碰 OBS" "$why" [ "$ok" = 1 ]
     end_case
 }
 
@@ -168,11 +165,10 @@ case_d() { # 停止中收到致命錯誤：不能翻成錯誤
     ctl stop
     wait_phase standby 8 || fail "d 前置：沒回到待命" "$(status_last)"
     sleep 1
-    if [[ "$(phase)" == standby ]] && ! history_has '^PHASE error' && [[ "$(engines)" == 0 ]]; then
-        pass "d 停止中收到致命錯誤：最後待命、從未進入錯誤"
-    else
-        fail "d 停止中收到致命錯誤：最後待命、從未進入錯誤" "最後=$(status_last) 曾 error=$(history_has '^PHASE error' && echo 是 || echo 否)"
-    fi
+    local ok=0
+    [[ "$(phase)" == standby ]] && ! history_has '^PHASE error' && [[ "$(engines)" == 0 ]] && ok=1
+    check "d 停止中收到致命錯誤：最後待命、從未進入錯誤" \
+        "最後=$(status_last) 曾 error=$(history_has '^PHASE error' && echo 是 || echo 否)" [ "$ok" = 1 ]
     end_case
 }
 
@@ -190,11 +186,10 @@ case_e() { # 結束矩陣：FIFO quit／SIGTERM／SIGINT × 正常／引擎忽�
                 quit) ctl quit ;;
                 *) kill -"$how" "$SHELL_PID" ;;
             esac
-            if wait_dead "$SHELL_PID" 7 && [[ "$(engines)" == 0 ]]; then
-                pass "e 結束 $how / 引擎 ${mode}：外殼與引擎 ${ELAPSED}s 內消失"
-            else
-                fail "e 結束 $how / 引擎 $mode" "外殼存活=$(alive "$SHELL_PID" && echo 是 || echo 否) 引擎數=$(engines) 等了 ${ELAPSED}s"
-            fi
+            local ok=0
+            wait_dead "$SHELL_PID" 7 && [[ "$(engines)" == 0 ]] && ok=1
+            check "e 結束 $how / 引擎 ${mode}：外殼與引擎 7 秒內消失（實際 ${ELAPSED}s）" \
+                "外殼存活=$(alive "$SHELL_PID" && echo 是 || echo 否) 引擎數=$(engines)" [ "$ok" = 1 ]
             end_case
         done
     done
@@ -208,19 +203,17 @@ case_f() { # 舊的 bad_command 不能被當成之後引擎被殺的原因
     local pid; pid=$(mock_pid)
     [[ -n "$pid" ]] && kill -9 "$pid"
     wait_phase error 5 || fail "f 前置：引擎被殺後沒進入錯誤" "$(status_last)"
-    local last; last=$(status_last)
-    if [[ "$last" != *不認得的指令* && "$last" == *引擎已結束* ]]; then
-        pass "f 舊 bad_command 不會出現在後來的結束原因"
-    else
-        fail "f 舊 bad_command 不會出現在後來的結束原因" "$last"
-    fi
+    local last ok=0
+    last=$(status_last)
+    [[ "$last" != *不認得的指令* && "$last" == *引擎已結束* ]] && ok=1
+    check "f 舊 bad_command 不會出現在後來的結束原因" "$last" [ "$ok" = 1 ]
     end_case
 }
 
 case_g() { # 結構：phase 只在 transition(to:) 一處被賦值
     local n
     n=$(grep -v '^[[:space:]]*//' "$SRC" | grep -cE '(^|[^A-Za-z_.])(self\.)?phase = ')
-    check "g phase 只在一處賦值（transition）— 目前 $n 處" [ "$n" = 1 ]
+    check "g phase 只在一處賦值（transition）" "目前 $n 處" [ "$n" = 1 ]
 }
 
 case_a; case_b; case_c; case_d; case_e; case_f; case_g

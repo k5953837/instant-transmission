@@ -13,6 +13,7 @@
   MOCK_QUIT_DELAY=<秒>                        收到 quit 後等多久才 bye（預設 0）
   MOCK_EMIT_ERROR=<code>                      ready 後主動送一個 error 事件（例如 bad_command，不會結束）
 """
+import argparse
 import json
 import os
 import signal
@@ -43,30 +44,26 @@ def emit(event, **fields):
     payload = {"event": event}
     payload.update(fields)
     with LOCK:
-        sys.stdout.write("@ " + json.dumps(payload, ensure_ascii=False) + "\n")
+        sys.stdout.write("@ " + json.dumps(payload, ensure_ascii=True) + "\n")
         sys.stdout.flush()
 
 
+FAILS = {  # MOCK_FAIL 的值 -> (error.msg, 結束代碼)
+    "no_camera": ("找不到有畫面的鏡頭", 2),
+    "vcam_busy": ("虛擬鏡頭被另一個引擎佔用", 3),
+    "vcam_failed": ("OBS Virtual Camera 開不起來", 3),
+}
+
+
 def parse_args(argv):
-    opts = {"control": False, "data_dir": None, "camera_name": None, "fx": "manga", "preview": False}
-    i = 0
-    while i < len(argv):
-        a = argv[i]
-        if a == "--control":
-            opts["control"] = True
-        elif a == "--data-dir" and i + 1 < len(argv):
-            opts["data_dir"] = argv[i + 1]
-            i += 1
-        elif a == "--camera-name" and i + 1 < len(argv):
-            opts["camera_name"] = argv[i + 1]
-            i += 1
-        elif a == "--fx" and i + 1 < len(argv):
-            opts["fx"] = argv[i + 1]
-            i += 1
-        elif a == "--preview":
-            opts["preview"] = True
-        i += 1
-    return opts
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("--control", action="store_true")
+    ap.add_argument("--data-dir")
+    ap.add_argument("--camera-name")
+    ap.add_argument("--fx", default="manga")
+    ap.add_argument("--preview", action="store_true")
+    opts, _unknown = ap.parse_known_args(argv)  # 測試用參數（--tag 等）不認得也沒關係
+    return vars(opts)
 
 
 class Mock:
@@ -109,8 +106,8 @@ class Mock:
                 threading.Thread(target=self.countdown, daemon=True).start()
         elif cmd in ("preview on", "preview off"):
             emit("preview", on=(cmd == "preview on"))
-        elif cmd in ("fx manga", "fx goku", "fx classic"):
-            self.fx = cmd.split()[1]
+        elif cmd.startswith("fx ") and cmd[3:] in ("manga", "goku", "classic"):
+            self.fx = cmd[3:]
             emit("fx", fx=self.fx)
         elif cmd == "quit":
             if not IGNORE_QUIT:
@@ -164,17 +161,12 @@ def main():
             open(once, "w").close()
     if fail:
         time.sleep(FAIL_DELAY)
-    if fail == "no_camera":
-        emit("error", code="no_camera", msg="找不到有畫面的鏡頭")
-        emit("bye")
-        time.sleep(EXIT_DELAY)
-        os._exit(2)
-    if fail in ("vcam_busy", "vcam_failed"):
-        msg = "虛擬鏡頭被另一個引擎佔用" if fail == "vcam_busy" else "OBS Virtual Camera 開不起來"
+    if fail in FAILS:
+        msg, status = FAILS[fail]
         emit("error", code=fail, msg=msg)
         emit("bye")
         time.sleep(EXIT_DELAY)
-        os._exit(3)
+        os._exit(status)
 
     time.sleep(READY_DELAY)  # 模擬開鏡頭的時間
     emit("ready", camera=opts["camera_name"] or "Mock 鏡頭", pid=os.getpid(),

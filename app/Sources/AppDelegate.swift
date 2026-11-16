@@ -108,6 +108,16 @@ private let allowedTransitions: [Phase.Kind: Set<Phase.Kind>] = [
     .quitting: [],
 ]
 
+/// 把區塊排到主執行緒的 run loop 上執行，**不走 main queue**。
+/// 不能在 main queue 的區塊裡直接呼叫 `NSApp.terminate`：applicationShouldTerminate 回 `.terminateLater` 時，
+/// terminate: 會在原地跑巢狀 run loop 等 reply；但這個巢狀 loop 是從 main queue 的區塊裡跑起來的，
+/// main queue 是串列的、正在忙，`DispatchQueue.main.async { reply }` 永遠排不到 → 外殼卡死。
+/// 所以會呼叫 terminate 的來源（訊號處理器、測試用控制通道的 `quit`）都用這個函式。
+func performOnMainRunLoop(_ block: @escaping () -> Void) {
+    RunLoop.main.perform(inModes: [.common], block: block)
+    CFRunLoopWakeUp(CFRunLoopGetMain())
+}
+
 /// 熱鍵 ⌃⌥⌘T（Carbon RegisterEventHotKey，不需要輔助使用權限）。
 private func hotKeyHandler(_: EventHandlerCallRef?, _: EventRef?, _: UnsafeMutableRawPointer?) -> OSStatus {
     DispatchQueue.main.async { (NSApp.delegate as? AppDelegate)?.toggleVanish() }
@@ -151,6 +161,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var bgHint: String?
     private var hotKeyRef: EventHotKeyRef?
     private var signalSources: [DispatchSourceSignal] = []
+    /// 引擎狀態是「已消失」或「消失中」（選單顯示「出現」、圖示改成虛線人像）。
+    private var isGone: Bool { engState == "gone" || engState == "vanishing" }
 
     // MARK: 啟動
 
@@ -164,7 +176,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         buildMenu()
         installHotKey()
         installSignalHandlers()
-        installDebugPopup()
         installTestControl()
         refresh()
 
@@ -192,39 +203,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         engine?.forceKill()
     }
 
-    /// SIGTERM／SIGINT → 正常結束流程。
-    /// 不能在 DispatchSource 的 main queue 處理器裡直接呼叫 `NSApp.terminate`：applicationShouldTerminate 回
-    /// `.terminateLater` 時，terminate: 會在原地跑巢狀 run loop 等 reply；但這個巢狀 loop 是從 main queue 的
-    /// 區塊裡跑起來的，main queue 是串列的、正在忙，`DispatchQueue.main.async { reply }` 永遠排不到 → 外殼卡死。
-    /// 所以訊號來源放在背景 queue，再用 RunLoop.perform（不屬於 main queue）排到主執行緒呼叫 terminate。
+    /// SIGTERM／SIGINT → 正常結束流程。訊號來源放在背景 queue，再用 `performOnMainRunLoop` 排到主執行緒呼叫 terminate
+    /// （原因見該函式）。
     private func installSignalHandlers() {
         for sig in [SIGTERM, SIGINT] {
             signal(sig, SIG_IGN)
             let src = DispatchSource.makeSignalSource(signal: sig, queue: .global())
-            src.setEventHandler {
-                RunLoop.main.perform(inModes: [.common]) { NSApp.terminate(nil) }
-                CFRunLoopWakeUp(CFRunLoopGetMain())
-            }
+            src.setEventHandler { performOnMainRunLoop { NSApp.terminate(nil) } }
             src.resume()
             signalSources.append(src)
         }
-    }
-
-    /// 測試用：設了 IT_DEBUG_POPUP="x,y"（螢幕座標，左上為原點）時，收到 SIGUSR1 就在該處彈出選單 1.5 秒。
-    /// 目的：前景全螢幕 App 會把選單列藏起來，選單列圖示被擺到螢幕外，截圖時用它把選單畫在可見處。
-    private func installDebugPopup() {
-        guard let spec = ProcessInfo.processInfo.environment["IT_DEBUG_POPUP"] else { return }
-        let parts = spec.split(separator: ",").compactMap { Double($0) }
-        guard parts.count == 2, let screen = NSScreen.main else { return }
-        signal(SIGUSR1, SIG_IGN)
-        let src = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
-        src.setEventHandler { [weak self] in
-            guard let self = self else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.menu.cancelTracking() }
-            self.menu.popUp(positioning: nil, at: NSPoint(x: parts[0], y: screen.frame.height - parts[1]), in: nil)
-        }
-        src.resume()
-        signalSources.append(src)
     }
 
     private func installHotKey() {
@@ -339,7 +327,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         engine = e
-        exitReason = nil
         TestHooks.log("EVENT engine_launched")
     }
 
@@ -374,11 +361,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch phase {
         case .starting, .running:
             // 沒有先送致命錯誤就結束：原因只取這個引擎自己的致命錯誤，否則顯示結束代碼。
-            transition(to: .error) {
-                self.errorShort = self.exitReason ?? "引擎已結束（代碼 \(status)）"
-                self.errorDetail = "完整記錄：~/Library/Logs/瞬間移動/engine.log"
-                self.countdown = nil
-            }
+            let logPath = (engineLogURL.path as NSString).abbreviatingWithTildeInPath
+            fail(short: exitReason ?? "引擎已結束（代碼 \(status)）", detail: "完整記錄：\(logPath)")
         case .error:
             break  // 致命錯誤已經顯示了，引擎只是收尾結束
         case .stopping:
@@ -392,6 +376,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// 致命錯誤：只有啟動中／執行中能轉成錯誤；停止中收到的由轉換表擋掉（不會冒出可按的「重新開始」）。
     private func fail(short: String, detail: String?) {
         transition(to: .error) {
             self.errorShort = short
@@ -423,6 +408,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.cameraName = ev["camera"] as? String
                 self.needBg = !((ev["has_bg"] as? Bool) ?? true)
             }
+            return  // transition 已經 refresh
         case "state":
             if let s = ev["state"] as? String { engState = s }
             noFrames = false
@@ -436,8 +422,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             bgHint = nil
         case "error":
             handleError(code: ev["code"] as? String ?? "", msg: ev["msg"] as? String ?? "")
+            return  // 需要更新畫面的分支自己 refresh
         default:
-            break  // fx / preview / bye：只是確認，外殼狀態已在送指令時更新
+            return  // fx / preview / bye：只是確認，外殼狀態已在送指令時更新
         }
         refresh()
     }
@@ -445,36 +432,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func handleError(code: String, msg: String) {
         switch code {
         case "no_camera":
-            fatal(short: "找不到有畫面的鏡頭",
-                  detail: "確認 iPhone 在旁邊，或到 系統設定 → 隱私權 → 相機 允許 瞬間移動")
+            fail(short: "找不到有畫面的鏡頭",
+                 detail: "確認 iPhone 在旁邊，或到 系統設定 → 隱私權 → 相機 允許 瞬間移動")
         case "vcam_busy":
-            fatal(short: "虛擬鏡頭被占用",
-                  detail: "虛擬鏡頭正被另一個程式使用（例如終端機的 ./run.sh），先關掉它")
+            fail(short: "虛擬鏡頭被占用",
+                 detail: "虛擬鏡頭正被另一個程式使用（例如終端機的 ./run.sh），先關掉它")
         case "vcam_failed":
-            fatal(short: "虛擬鏡頭啟動失敗",
-                  detail: "OBS Virtual Camera 開不起來：按「重新開始」再試一次")
+            fail(short: "虛擬鏡頭啟動失敗",
+                 detail: "OBS Virtual Camera 開不起來：按「重新開始」再試一次")
         case "internal":
             exitReason = msg  // 引擎隨後會自己結束；結束時當作原因顯示
         case "no_frames":
             noFrames = true
+            refresh()
         case "no_bg":
             needBg = true
+            refresh()
         case "bg_save_failed":
             countdown = nil  // 倒數已結束；不清掉的話狀態會卡在「倒數 1」、重拍背景永遠停用
             bgHint = "背景沒存成功：確認磁碟空間後再按「重拍背景」"
+            refresh()
         case "bad_command":
             NSLog("engine bad_command: %@", msg)  // 外殼自己送錯指令，只留記錄，不打擾使用者
         default:
             NSLog("engine error %@: %@", code, msg)
-        }
-    }
-
-    /// 致命錯誤：只有啟動中／執行中能轉成錯誤；停止中收到的由轉換表擋掉（不會冒出可按的「重新開始」）。
-    private func fatal(short: String, detail: String) {
-        transition(to: .error) {
-            self.errorShort = short
-            self.errorDetail = detail
-            self.countdown = nil
         }
     }
 
@@ -557,7 +538,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let parts = line.split(separator: " ", maxSplits: 1).map(String.init)
         let arg = parts.count > 1 ? parts[1] : ""
         switch parts.first {
-        case "start": if phase == .standby || phase == .error { startStopAction() }
+        case "start": requestStart()
         case "stop": if phase.kind == .starting || phase == .running { startStopAction() }
         case "toggle": toggleAction()
         case "camera":
@@ -616,7 +597,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.menu = menu
         statusItem.button?.imagePosition = .imageLeading
-        rebuildCameraMenu()
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -627,12 +607,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if menu === cameraMenu { rebuildCameraMenu() }
     }
 
+    private lazy var cameraSession = AVCaptureDevice.DiscoverySession(
+        deviceTypes: [.builtInWideAngleCamera, .continuityCamera, .external],
+        mediaType: .video, position: .unspecified)
+
     private func discoverCameras() -> [String] {
-        let session = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInWideAngleCamera, .continuityCamera, .external],
-            mediaType: .video, position: .unspecified)
         var names: [String] = []
-        for d in session.devices {
+        for d in cameraSession.devices {
             let n = d.localizedName
             let low = n.lowercased()
             // 與引擎的 _is_input_candidate 一致：桌上視角引擎不收，列出來選了只會 no_camera
@@ -729,8 +710,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .error: startStopItem.title = "重新開始"; startStopItem.isEnabled = true
         }
         // 消失／出現
-        let gone = engState == "gone" || engState == "vanishing"
-        toggleItem.title = gone ? "出現" : "消失"
+        toggleItem.title = isGone ? "出現" : "消失"
         toggleItem.isEnabled = phase == .running
         rebgItem.isEnabled = phase == .running && countdown == nil
 
@@ -753,8 +733,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .error:
             symbol = "exclamationmark.triangle"
         case .running:
-            if engState == "gone" || engState == "vanishing" { symbol = "person.crop.circle.dashed" }
-            else { symbol = "hand.point.up.left.fill" }
+            symbol = isGone ? "person.crop.circle.dashed" : "hand.point.up.left.fill"
             if let n = countdown { title = " \(n)" }
         }
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "瞬間移動")

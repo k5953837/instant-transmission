@@ -1,5 +1,21 @@
 import Foundation
 
+/// 把一塊一塊進來的位元組切成以 `\n` 結尾的完整行（不含換行字元）；沒結尾的尾巴留到下一次 `append`。
+/// Engine 的 stdout 與 TestHooks 的控制 FIFO 共用。非執行緒安全，呼叫端自己加鎖或只在單一執行緒用。
+struct LineBuffer {
+    private var pending = Data()
+
+    mutating func append(_ data: Data) -> [Data] {
+        pending.append(data)
+        var lines: [Data] = []
+        while let nl = pending.firstIndex(of: 0x0A) {
+            lines.append(pending.subdata(in: pending.startIndex..<nl))
+            pending.removeSubrange(pending.startIndex...nl)
+        }
+        return lines
+    }
+}
+
 /// 一個引擎子程序。協定見 docs/PROTOCOL.md：stdin 送指令、stdout 收 `@ ` 開頭的 JSON 事件。
 /// 事件名稱放在 JSON 的 "event" 欄位（與 tests/protocol_check.py 一致）。
 ///
@@ -15,7 +31,7 @@ final class Engine {
     private let stdoutPipe = Pipe()
     private let lock = NSLock()
     private let timerQueue = DispatchQueue(label: "it.engine.timers")
-    private var buffer = Data()
+    private var buffer = LineBuffer()
     private var exitStatus: Int32?   // 行程結束後才有值
     private var eofSeen = false
     private var exitDelivered = false
@@ -81,12 +97,7 @@ final class Engine {
 
     private func consume(_ data: Data) {
         lock.lock()
-        buffer.append(data)
-        var lines: [Data] = []
-        while let nl = buffer.firstIndex(of: 0x0A) {
-            lines.append(buffer.subdata(in: buffer.startIndex..<nl))
-            buffer.removeSubrange(buffer.startIndex...nl)
-        }
+        let lines = buffer.append(data)
         lock.unlock()
         for raw in lines {
             guard let line = String(data: raw, encoding: .utf8), line.hasPrefix("@ ") else { continue }

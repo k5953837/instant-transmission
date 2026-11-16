@@ -8,22 +8,22 @@ import Foundation
 /// - 啟用時外殼不會去結束真正的 OBS、設定改存獨立的 UserDefaults 網域、也略過「已有另一個實例」檢查。
 enum TestHooks {
     private static let env = ProcessInfo.processInfo.environment
-    static let controlPath: String? = {
-        guard let p = env["IT_TEST_CONTROL"], !p.isEmpty else { return nil }
+    /// 環境變數有設且非空才算數。
+    private static func envPath(_ key: String) -> String? {
+        guard let p = env[key], !p.isEmpty else { return nil }
         return p
-    }()
+    }
+    static let controlPath = envPath("IT_TEST_CONTROL")
     static var enabled: Bool { controlPath != nil }
     static let defaultsSuite = "local.instant-transmission.test"
 
-    private static let statusPath: String? = {
-        guard let p = env["IT_TEST_STATUS"], !p.isEmpty else { return nil }
-        return p
-    }()
+    private static let statusPath = envPath("IT_TEST_STATUS")
     private static let statusQueue = DispatchQueue(label: "it.test.status")
 
-    /// 附加一行到狀態檔（多執行緒安全）。沒啟用測試模式時什麼都不做。
-    static func log(_ line: String) {
+    /// 附加一行到狀態檔（多執行緒安全）。沒啟用測試模式時什麼都不做，`line` 也不會被組出來（autoclosure）。
+    static func log(_ message: @autoclosure () -> String) {
         guard enabled else { return }
+        let line = message()
         NSLog("test: %@", line)
         guard let path = statusPath else { return }
         statusQueue.sync {
@@ -38,26 +38,21 @@ enum TestHooks {
     }
 
     /// 開 FIFO（O_RDWR：不會因為沒有寫入端而卡住，也不會在寫入端關閉時讀到 EOF）並在背景執行緒逐行讀。
-    /// 每行用 RunLoop.perform 排到主執行緒，不走 main queue：
-    /// `quit` 會呼叫 NSApp.terminate，跟訊號處理同樣不能從 main queue 區塊裡呼叫（見 AppDelegate.installSignalHandlers）。
+    /// 每行用 `performOnMainRunLoop` 排到主執行緒，不走 main queue：`quit` 會呼叫 NSApp.terminate（原因見該函式）。
     static func startControlReader(_ handler: @escaping (String) -> Void) {
         guard let path = controlPath else { return }
         let fd = open(path, O_RDWR)
         guard fd >= 0 else { NSLog("test: 無法開啟控制 FIFO %@", path); return }
         let thread = Thread {
-            var pending = Data()
+            var lines = LineBuffer()
             var chunk = [UInt8](repeating: 0, count: 4096)
             while true {
                 let n = read(fd, &chunk, chunk.count)
                 if n <= 0 { return }
-                pending.append(contentsOf: chunk[0..<n])
-                while let nl = pending.firstIndex(of: 0x0A) {
-                    let raw = pending.subdata(in: pending.startIndex..<nl)
-                    pending.removeSubrange(pending.startIndex...nl)
+                for raw in lines.append(Data(chunk[0..<n])) {
                     guard let line = String(data: raw, encoding: .utf8)?.trimmingCharacters(in: .whitespaces),
                           !line.isEmpty else { continue }
-                    RunLoop.main.perform(inModes: [.common]) { handler(line) }
-                    CFRunLoopWakeUp(CFRunLoopGetMain())
+                    performOnMainRunLoop { handler(line) }
                 }
             }
         }
