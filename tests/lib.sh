@@ -32,3 +32,23 @@ waitlog() {
   done
   return 1
 }
+
+# vcam_locked：虛擬鏡頭子程序的 flock 目前是否被持有（持有＝有引擎正在輸出）。拿得到鎖＝沒人用，回 1。
+vcam_locked() {
+  $PY -c "
+import fcntl,os,sys
+fd=os.open('/tmp/instant_transmission_vcam.lock',os.O_RDWR|os.O_CREAT,0o644)
+try: fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+except OSError: sys.exit(0)
+sys.exit(1)"
+}
+
+# waitlog_cmd <command> <tries> [sleep]，每 sleep 秒（預設 0.25）執行一次 command，成功回 0、逾時回 1
+waitlog_cmd() {
+  local i
+  for i in {1..$2}; do
+    $1 && return 0
+    sleep ${3:-0.25}
+  done
+  return 1
+}

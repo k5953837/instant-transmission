@@ -509,7 +509,15 @@ class Output:
             if self.proc.is_alive():
                 self.proc.kill()
                 self.proc.join(timeout=2)
+            try:
+                self.proc.close()  # 放掉 Process 內部資源，也不再被 multiprocessing 的 _children 抓著
+            except ValueError:  # 子程序 kill 後仍沒結束：留給 daemon 機制處理，別讓收尾失敗
+                pass
             self.proc = None
+            # mp 的 Lock／Event 在 spawn 模式下是具名 POSIX semaphore，只有物件被回收（或直譯器正常收尾）時
+            # 才會 sem_unlink。凍結版 engine_main 結束時用 os._exit 跳過直譯器收尾，若這裡還抓著參照，
+            # resource_tracker 會報 "leaked semaphore objects"；所以關閉時就主動放掉參照。
+            self.lock = self.stop = None
         if self.shm is not None:
             self.shm.close()
             try:
@@ -685,11 +693,19 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
             if bg is None:
                 ctl.emit("need_bg")
         print("🫵  兩指併攏放眉心 → 瞬間移動。再做一次 → 回來。按 v 手動切換、b 重拍背景、q 離開。")
+        last_alive = time.time()
         while True:
             now = time.time()
             if ctl:
                 if ctl.quit.is_set():
                     break
+                # 虛擬鏡頭子程序死了（例如 ./run.sh 啟動時把我們的子程序當殘留清掉）就不能繼續假裝「輸出中」。
+                # 用時間而不是幀數檢查，且放在讀鏡頭之前：鏡頭讀不到畫面、迴圈一直 continue 或幀率掉下來時，
+                # 也能在約 0.5 秒內偵測到。
+                if now - last_alive >= 0.5:
+                    last_alive = now
+                    if not out.alive():
+                        raise VcamFailed("虛擬鏡頭子程序意外結束")
                 pending += ctl.drain()
                 for c in pending:
                     if c[0] == "toggle":
@@ -803,8 +819,7 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
                 composed, anim, gone = frame, None, False
 
             sent = out.send(composed)
-            if ctl and (not sent or n % 30 == 0) and not out.alive():
-                # 例如 ./run.sh 啟動時把我們的子程序當殘留清掉：不能繼續假裝「輸出中」
+            if ctl and not sent and not out.alive():
                 raise VcamFailed("虛擬鏡頭子程序意外結束")
             if ctl:
                 if anim is not None:
