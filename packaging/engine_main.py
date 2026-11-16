@@ -13,23 +13,15 @@ def _selftest_child(shm_name, size):
     # 此時 __main__ 必須已經有這個名字。
     from multiprocessing import shared_memory
 
+    import vcam_worker  # noqa: F401 — 確認真正的 vcam 子程序模組有被打包進來
+
     shm = shared_memory.SharedMemory(name=shm_name)
     shm.buf[0] = 42
+    shm.buf[1] = "cv2" not in sys.modules  # vcam_worker 不該連帶載入 cv2／mediapipe
     shm.close()
 
 
 multiprocessing.freeze_support()
-
-
-def _stub_matplotlib():
-    """mediapipe 的 drawing_utils 在 import 時 `import matplotlib.pyplot`，但只有 plot_landmarks 會用到。
-    engine 不畫圖，用空殼取代，省下約 20MB，也避免 PyInstaller 的 matplotlib runtime hook
-    每次啟動把 MPLCONFIGDIR 指到新的暫存目錄、重建字型快取（實測每次啟動多約 7 秒）。"""
-    import types
-
-    for name in ("matplotlib", "matplotlib.pyplot"):
-        sys.modules.setdefault(name, types.ModuleType(name))
-    sys.modules["matplotlib"].pyplot = sys.modules["matplotlib.pyplot"]
 
 
 def _selftest_spawn():
@@ -38,12 +30,12 @@ def _selftest_spawn():
 
     ctx = multiprocessing.get_context("spawn")
     shm = shared_memory.SharedMemory(create=True, size=16)
-    shm.buf[0] = 0
+    shm.buf[0] = shm.buf[1] = 0
     try:
         p = ctx.Process(target=_selftest_child, args=(shm.name, 16))
         p.start()
         p.join(30)
-        ok = p.exitcode == 0 and shm.buf[0] == 42
+        ok = p.exitcode == 0 and shm.buf[0] == 42 and shm.buf[1] == 1
     finally:
         shm.close()
         shm.unlink()
@@ -55,8 +47,6 @@ if __name__ == "__main__":
     multiprocessing.set_start_method("spawn", force=True)
     if os.environ.get("IT_SELFTEST_SPAWN") == "1":
         sys.exit(_selftest_spawn())
-    if getattr(sys, "frozen", False):
-        _stub_matplotlib()
     from instant_transmission import main
 
     code = main()

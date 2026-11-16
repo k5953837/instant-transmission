@@ -23,13 +23,18 @@ hiddenimports += ["PIL", "PIL.Image", "PIL.ImageDraw", "PIL.ImageFont"]
 
 a = Analysis(
     [os.path.join(SPECPATH, "engine_main.py")],
-    pathex=[ROOT],
+    # stubs 放最前面：打包 matplotlib 空殼（packaging/stubs/matplotlib），不是 venv 裡真的那個
+    pathex=[os.path.join(SPECPATH, "stubs"), ROOT],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
-    excludes=["matplotlib", "tkinter", "sounddevice", "PyQt5", "PyQt6", "PySide2", "PySide6"],
+    excludes=["tkinter", "sounddevice", "PyQt5", "PyQt6", "PySide2", "PySide6"],
     noarchive=False,
 )
+# PyInstaller 內建的 matplotlib hook 一看到「matplotlib」就會從 venv 收進 mpl-data（約 10MB）並加上
+# MPLCONFIGDIR runtime hook；空殼都用不到，濾掉。
+a.datas = [d for d in a.datas if not d[0].startswith("matplotlib/")]
+a.scripts = [s for s in a.scripts if "mplconfig" not in s[0] and "mpldata" not in s[0]]
 pyz = PYZ(a.pure)
 exe = EXE(
     pyz,

@@ -1,0 +1,34 @@
+# 測試共用函式。用法：先 cd 到專案根目錄，再 `source "${0:A:h}/lib.sh"`（zsh）。
+PY=${PY:-.venv/bin/python}
+CROP=267,920,986,587   # 原片裡 webcam 視窗的裁切區（x,y,w,h）
+
+# grab <out.jpg>：從 OBS Virtual Camera 讀回一張畫面
+grab() {
+  timeout -s KILL 12 ffmpeg -hide_banner -loglevel error -f avfoundation -framerate 60 -video_size 1920x1080 \
+    -pixel_format uyvy422 -i "OBS Virtual Camera" -frames:v 1 -update 1 -y "$1"
+}
+
+# mkbg <png> [b g r]：做一張 1280x720 的純色背景板（預設綠色）
+mkbg() {
+  $PY -c "import cv2,numpy as np,sys;b=np.zeros((720,1280,3),np.uint8);b[:]=tuple(int(v) for v in sys.argv[2:5]);cv2.imwrite(sys.argv[1],b)" \
+    "$1" ${2:-40} ${3:-170} ${4:-40}
+}
+
+# is_green <jpg>：整張平均色是不是綠色（g>120 且比 b、r 都高 60 以上）；平均色印到 stderr
+is_green() {
+  $PY -c "
+import cv2,sys
+f=cv2.imread(sys.argv[1]); b,g,r=f.reshape(-1,3).mean(0)
+print('BGR mean',[round(b),round(g),round(r)], file=sys.stderr)
+sys.exit(0 if (g>120 and g>b+60 and g>r+60) else 1)" "$1"
+}
+
+# waitlog <pattern> <file> <tries> [sleep]：每 sleep 秒（預設 0.25）看一次 file 有沒有 pattern，找到回 0、逾時回 1
+waitlog() {
+  local i
+  for i in {1..$3}; do
+    command grep -q "$1" "$2" && return 0
+    sleep ${4:-0.25}
+  done
+  return 1
+}

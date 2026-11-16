@@ -26,6 +26,14 @@ QUIT_TIMEOUT = 6
 
 results: list[tuple[str, bool, str]] = []
 
+# toggle 一輪：(要送的指令；空字串＝接著上一步等下一個狀態, 預期狀態, 檢查名稱)
+TOGGLE_STEPS = (
+    ("toggle", "vanishing", "toggle → vanishing"),
+    ("", "gone", "→ gone"),
+    ("toggle", "returning", "再 toggle → returning"),
+    ("", "live", "→ live"),
+)
+
 
 def check(name: str, ok: bool, detail: str = "") -> bool:
     results.append((name, ok, detail))
@@ -121,10 +129,11 @@ def alive(pid: int) -> bool:
     return bool(st) and not st.startswith("Z")
 
 
-def run(args, cmd: list[str]) -> int:
+def run(args, cmd: list[str]) -> None:
+    """跑完所有檢查；結束代碼由 finish() 直接 sys.exit。"""
     eng = Engine(cmd)
     try:
-        return _run(args, eng)
+        _run(args, eng)
     finally:
         if eng.proc.poll() is None:  # 檢查失敗時不留殘餘程序
             eng.proc.kill()
@@ -138,7 +147,7 @@ def run(args, cmd: list[str]) -> int:
         print(f"\n{len(results) - len(fails)}/{len(results)} 項通過", "— PROTOCOL PASS" if not fails else "— PROTOCOL FAIL")
 
 
-def _run(args, eng: Engine) -> int:
+def _run(args, eng: Engine) -> None:
     # 1. ready
     ev, _ = eng.wait_ev("ready", READY_TIMEOUT)
     if not check("ready 在 60 秒內出現", ev is not None, "逾時或引擎提前結束"):
@@ -148,11 +157,10 @@ def _run(args, eng: Engine) -> int:
     check("ready.pid 是整數", isinstance(ev.get("pid"), int))
     check("ready.has_bg 是 bool", isinstance(ev.get("has_bg"), bool))
     has_bg = bool(ev.get("has_bg"))
-    if args.bg_present:
-        check("ready.has_bg == true（--bg-present）", has_bg)
-    elif args.no_bg:
-        check("ready.has_bg == false（--no-bg）", not has_bg)
-    has_bg = True if args.bg_present else (False if args.no_bg else has_bg)
+    if args.bg_present or args.no_bg:  # 有宣告就以宣告為準（兩者都沒給才看 ready.has_bg）
+        expect = args.bg_present
+        check(f"ready.has_bg == {str(expect).lower()}（--{'bg-present' if expect else 'no-bg'}）", has_bg == expect)
+        has_bg = expect
     root_pid = eng.proc.pid
 
     if not has_bg:
@@ -186,18 +194,16 @@ def _run(args, eng: Engine) -> int:
 
     # 5. toggle
     def toggle_round(label: str):
-        m = eng.mark()
-        eng.send("toggle")
-        e1, i1 = eng.wait_ev("state", 10, m, state="vanishing")
-        check(f"{label}：toggle → vanishing", e1 is not None)
-        e2, _ = eng.wait_ev("state", 10, i1 if e1 else m, state="gone") if e1 else (None, 0)
-        check(f"{label}：→ gone", e2 is not None)
-        m = eng.mark()
-        eng.send("toggle")
-        e3, i3 = eng.wait_ev("state", 10, m, state="returning")
-        check(f"{label}：再 toggle → returning", e3 is not None)
-        e4, _ = eng.wait_ev("state", 10, i3 if e3 else m, state="live") if e3 else (None, 0)
-        check(f"{label}：→ live", e4 is not None)
+        start, found = 0, True
+        for cmd, state, desc in TOGGLE_STEPS:
+            if cmd:
+                start = eng.mark()
+                eng.send(cmd)
+            # 上一步沒等到就不用再等這一步（直接記失敗）
+            e, i = eng.wait_ev("state", 10, start, state=state) if (cmd or found) else (None, start)
+            found = e is not None
+            start = i if found else start
+            check(f"{label}：{desc}", found)
 
     def rebg():
         m = eng.mark()
@@ -253,12 +259,13 @@ def _run(args, eng: Engine) -> int:
         time.sleep(0.2)
         left = [p for p in kids if alive(p)]
     check(f"結束後沒有殘留子程序（結束前有 {len(kids)} 個）", not left, f"仍存活 {left}")
-    return finish(eng)
+    finish(eng)
 
 
-def finish(eng: Engine) -> int:
+def finish(eng: Engine):
+    """補最後一項檢查並以 sys.exit 結束（run() 的 finally 仍會印總結、清殘餘程序）。"""
     check("所有 @ 行都是合法 JSON 且有 event 欄位", not eng.bad_lines, f"{eng.bad_lines[:3]}")
-    return 0 if all(r[1] for r in results) else 1
+    sys.exit(0 if all(r[1] for r in results) else 1)
 
 
 def main():
@@ -272,8 +279,7 @@ def main():
     cmd = args.cmd[1:] if args.cmd and args.cmd[0] == "--" else args.cmd
     if not cmd:
         ap.error("需要在 -- 之後給引擎指令")
-    code = run(args, cmd)
-    sys.exit(code if all(r[1] for r in results) else 1)
+    run(args, cmd)
 
 
 if __name__ == "__main__":

@@ -15,9 +15,11 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import queue
+import signal
 import sys
 import threading
 import time
@@ -29,6 +31,7 @@ import numpy as np
 
 import fx
 import fx_manga
+from vcam_worker import VCAM_LOCK, _vcam_worker
 
 HERE = Path(__file__).resolve().parent
 MODELS = HERE / "models"
@@ -365,103 +368,76 @@ def open_camera(name: str | None, w: int, h: int):
     raise NoCamera("沒有任何鏡頭有畫面。請確認相機權限（系統設定 → 隱私權與安全性 → 相機）。")
 
 
+def _median_bg(frames):
+    """多張畫面逐像素取中位數（濾掉路過的人），回傳 uint8 背景圖。"""
+    return np.median(np.stack(frames), axis=0).astype(np.uint8)
+
+
+def _draw_leave_frame(view, left: float | None):
+    """在預覽畫面上畫「請離開畫面」倒數；left=None 表示倒數結束、正在擷取。"""
+    msg = "Capturing..." if left is None else f"Leave the frame: {left:0.1f}s"
+    cv2.putText(view, msg, (40, 80), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (0, 255, 255), 4)
+
+
 def capture_background(cap, seconds, show, dest=DEFAULT_BG):
     print(f"📸 {seconds} 秒後拍背景，請離開鏡頭畫面…")
     t0 = time.time()
     while time.time() - t0 < seconds:
         ok, f = cap.read()
         if ok and show:
-            left = seconds - (time.time() - t0)
             v = f.copy()
-            cv2.putText(v, f"Leave the frame: {left:0.1f}s", (40, 80), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (0, 255, 255), 4)
+            _draw_leave_frame(v, seconds - (time.time() - t0))
             cv2.imshow(PREVIEW_WIN, v)
             cv2.waitKey(1)
     frames = []
     for _ in range(20):
         ok, f = cap.read()
         if ok:
-            frames.append(f.astype(np.float32))
-    bg = np.median(np.stack(frames), axis=0).astype(np.uint8)
+            frames.append(f)
+    bg = _median_bg(frames)
     cv2.imwrite(str(dest), bg)
     print(f"✅ 背景已存到 {dest}")
     return bg
 
 
-WORKER_PIDFILE = Path("/tmp/instant_transmission_vcam.pid")
-
-
-def _parent_alive(ppid: int) -> bool:
-    """父程序 ppid 還活著嗎？父程序死掉後子程序會被 launchd（pid 1）收養，ppid 變成 1。"""
-    if ppid <= 1:
-        return False
+def _try_lock(fd) -> bool:
     try:
-        os.kill(ppid, 0)
-    except ProcessLookupError:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
         return False
-    except PermissionError:
-        pass
     return True
 
 
 def _kill_stale_worker(protect_live: bool = False):
     """上次沒收乾淨的虛擬鏡頭子程序會跟這次搶 OBS Virtual Camera（Meet 會變成沒畫面），先清掉。
 
-    protect_live=True（控制模式）：子程序的父引擎還活著 → 不殺，丟 VcamBusy；只清父程序已死的殘留。
+    判斷靠 vcam_worker 的 flock：能拿到鎖＝沒有子程序活著（立刻放掉）；拿不到＝有。
+    protect_live=True（控制模式）：拿不到就丟 VcamBusy，什麼都不殺；
+    否則（CLI）殺掉鎖檔裡記的 pid，最多等 3 秒讓核心放鎖——CLI 一向是後來者把前一個的子程序擠掉。
     """
-    import signal as _sig
-    import subprocess
-
+    fd = os.open(VCAM_LOCK, os.O_RDWR | os.O_CREAT, 0o644)
     try:
-        pid = int(WORKER_PIDFILE.read_text().strip())
-    except (OSError, ValueError):
-        return
-    try:
-        # 一次 ps 同時拿 ppid 與指令列
-        info = subprocess.run(["ps", "-o", "ppid=,command=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
-        ppid_s, _, cmd = info.partition(" ")
-        if "multiprocessing" in cmd:
-            if protect_live and _parent_alive(int(ppid_s)):
-                raise VcamBusy(f"虛擬鏡頭正被另一個執行中的引擎佔用（子程序 pid {pid}）")
-            os.kill(pid, _sig.SIGKILL)
-            print(f"🧹 清掉上次殘留的虛擬鏡頭程序 pid {pid}")
-    except ProcessLookupError:
-        pass
-    WORKER_PIDFILE.unlink(missing_ok=True)
-
-
-def _vcam_worker(shm_name, w, h, fps, lock, stop, status):
-    """獨立程序：從共享記憶體拿最新畫面送進 OBS Virtual Camera。
-
-    送畫面的節奏（sleep_until_next_frame）跟鏡頭擷取、手勢偵測分開，主迴圈偶爾慢一點也不會讓 Meet 掉幀。
-    """
-    from multiprocessing import shared_memory
-
-    import pyvirtualcam
-
-    WORKER_PIDFILE.write_text(str(os.getpid()))
-    shm = shared_memory.SharedMemory(name=shm_name)
-    buf = np.ndarray((h, w, 3), np.uint8, buffer=shm.buf)
-    frame = np.empty_like(buf)
-    try:
-        cam = pyvirtualcam.Camera(w, h, fps, fmt=pyvirtualcam.PixelFormat.BGR, backend="obs")
-    except Exception as e:  # noqa: BLE001
-        status.put(("err", str(e)))
-        shm.close()
-        return
-    status.put(("ok", cam.device))
-    parent = os.getppid()
-    with cam:
-        # 主程式掛掉（關終端機、被 kill）就自己結束，避免 Meet 上卡著一張凍結畫面
-        while not stop.is_set() and os.getppid() == parent:
-            # 有逾時：主程式若在握著鎖時被 kill -9，這裡才不會永遠卡住、跑不到上面的存活檢查
-            if lock.acquire(timeout=0.2):
+        if _try_lock(fd):
+            return
+        if protect_live:
+            raise VcamBusy("虛擬鏡頭正被另一個執行中的引擎佔用")
+        killed = None
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            # 子程序剛拿到鎖、pid 還沒寫進去時讀到空字串：下一輪再讀
+            pid = int(os.pread(fd, 32, 0).decode().strip() or 0)
+            if pid > 1 and pid != killed:
                 try:
-                    np.copyto(frame, buf)
-                finally:
-                    lock.release()
-            cam.send(frame)
-            cam.sleep_until_next_frame()
-    shm.close()
+                    os.kill(pid, signal.SIGKILL)
+                    print(f"🧹 清掉上次殘留的虛擬鏡頭程序 pid {pid}")
+                except ProcessLookupError:
+                    pass
+                killed = pid
+            time.sleep(0.05)
+            if _try_lock(fd):
+                return
+    finally:
+        os.close(fd)  # 關檔同時放掉我們剛拿到的鎖
 
 
 class Output:
@@ -470,17 +446,17 @@ class Output:
         self.shm = None
         if not virtual:
             return
-        import multiprocessing as mp
-        from multiprocessing import shared_memory
-
         _kill_stale_worker(protect_live)
         try:
-            self._start(mp, shared_memory, w, h, fps, first_frame)
+            self._start(w, h, fps, first_frame)
         except BaseException:  # 含 SIGTERM 轉成的 KeyboardInterrupt：不留下子程序與共享記憶體
             self.close()
             raise
 
-    def _start(self, mp, shared_memory, w, h, fps, first_frame):
+    def _start(self, w, h, fps, first_frame):
+        import multiprocessing as mp
+        from multiprocessing import shared_memory
+
         ctx = mp.get_context("spawn")
         self.shm = shared_memory.SharedMemory(create=True, size=w * h * 3)
         self.buf = np.ndarray((h, w, 3), np.uint8, buffer=self.shm.buf)
@@ -502,7 +478,6 @@ class Output:
                 self.proc.kill()
                 self.proc.join(timeout=2)
         if kind != "ok":
-            self.close()
             raise VcamFailed(
                 "開不了 OBS Virtual Camera：\n  "
                 + msg
@@ -651,10 +626,6 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
         if not args.no_virtual:
             _kill_stale_worker(protect_live=True)  # 有別的引擎在用虛擬鏡頭 → VcamBusy，什麼都不動
 
-    def emit(event, **fields):
-        if ctl:
-            ctl.emit(event, **fields)
-
     cap = out = None
     try:
         if args.video_file:
@@ -670,9 +641,7 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
         if (W, H) != (args.width, args.height):
             print(f"ℹ️  鏡頭實際解析度 {W}x{H}，輸出會縮放成 {args.width}x{args.height}")
         W, H = args.width, args.height
-        show = args.preview if ctl else not args.no_preview
-        if args.no_preview:
-            show = False
+        show = (args.preview if ctl else True) and not args.no_preview
 
         bg = None
         if args.bg:
@@ -711,9 +680,10 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
         if isinstance(cap, FileCamera):  # 模型載入花的時間不要吃掉影片開頭
             cap.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
             cap.t0 = None
-        emit("ready", camera=cap.name, pid=os.getpid(), has_bg=bg is not None, fx=args.fx)
-        if ctl and bg is None:
-            emit("need_bg")
+        if ctl:
+            ctl.emit("ready", camera=cap.name, pid=os.getpid(), has_bg=bg is not None, fx=args.fx)
+            if bg is None:
+                ctl.emit("need_bg")
         print("🫵  兩指併攏放眉心 → 瞬間移動。再做一次 → 回來。按 v 手動切換、b 重拍背景、q 離開。")
         while True:
             now = time.time()
@@ -771,7 +741,7 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
                         if len(rebg["frames"]) >= 20:
                             frames, rebg = rebg["frames"], None  # 先結束重拍：失敗也不會每幀重試、frames 越堆越多
                             try:
-                                img = np.median(np.stack(frames), axis=0).astype(np.uint8)
+                                img = _median_bg(frames)
                                 saved = cv2.imwrite(str(bg_path), img)
                             except Exception as e:  # noqa: BLE001 — 一定要回 bg_saved 或 bg_save_failed，外殼倒數才不會卡住
                                 print("⚠️ 背景處理失敗：", e)
@@ -860,8 +830,8 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
                     d = det.st.debug
                     cv2.putText(view, f"{d} hold={progress:.2f} gone={gone}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
                 if rebg is not None:
-                    msg = f"Leave the frame: {max(0, 5 - (now - rebg['t0'])):0.1f}s" if now - rebg["t0"] < 5 else "Capturing..."
-                    cv2.putText(view, msg, (40, 80), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (0, 255, 255), 4)
+                    el = now - rebg["t0"]
+                    _draw_leave_frame(view, 5 - el if el < 5 else None)
                 if progress > 0 and anim is None:
                     cv2.rectangle(view, (0, H - 8), (int(W * progress), H), (0, 200, 255), -1)
                 cv2.imshow(PREVIEW_WIN, view)
@@ -884,8 +854,6 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
     finally:
         # 收尾期間（含 quit 指令觸發的正常收尾）不讓 SIGTERM／SIGHUP 轉成的 KeyboardInterrupt 打斷清理；
         # 真的卡住時外殼會再送 SIGKILL。
-        import signal
-
         for _s in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(_s, signal.SIG_IGN)
         if out is not None:
@@ -923,8 +891,6 @@ def main() -> int:
     if args.list_cameras:
         list_cameras()
         return 0
-
-    import signal
 
     quitting = [False]
 
