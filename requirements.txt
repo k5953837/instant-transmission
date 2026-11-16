@@ -2,6 +2,8 @@ mediapipe
 opencv-python
 pyvirtualcam
 numpy
+pillow
+pyinstaller
 pyobjc-framework-AVFoundation
 pyobjc-framework-CoreMedia
 pyobjc-framework-Quartz
