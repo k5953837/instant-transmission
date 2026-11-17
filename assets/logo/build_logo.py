@@ -115,6 +115,23 @@ def body_open():
   <g fill="{PAPER}">{BODY}</g>"""
 
 
+# SFX 三層（不靠 paint-order）：白色外暈（把集中線／白縫從字周圍清掉）→ 黑邊（字形 + 描邊）→ 白字填色
+SFX = dict(text="シュン！", size=150, tx=268, ty=712, tilt=8,
+           ink=8, halo=16)  # ink／halo ＝ 黑邊／白暈「向外」多出的寬度（px）
+
+
+def sfx_layers():
+    c = SFX
+    d, w, h = sfx_paths(c["text"], c["size"])
+    gg = f'transform="translate({c["tx"]} {c["ty"]}) rotate({c["tilt"]} {f(w/2)} {f(h/2)})"'
+    return [f'  <g {gg} stroke-linejoin="round">',
+            # 白暈要夠寬（ink+halo ≥ 24）才能把「ユ」中間的開口整個蓋住，否則會漏出 1 px 的黑點（後面的集中線）
+            f'    <path d="{d}" fill="{PAPER}" stroke="{PAPER}" stroke-width="{2 * (c["ink"] + c["halo"])}"/>',
+            f'    <path d="{d}" fill="{INK}" stroke="{INK}" stroke-width="{2 * c["ink"]}"/>',
+            f'    <path d="{d}" fill="{PAPER}"/>',
+            "  </g>"]
+
+
 def mark(simple: bool) -> str:
     g = GEOM["simple" if simple else "full"]
     rays = focus_rays(512, 512, seed=SEED, base_r=760, **g["rays"])
@@ -125,15 +142,7 @@ def mark(simple: bool) -> str:
              bust(g),
              f'  <path d="{g["slit"]}" fill="{PAPER}" stroke="{INK}" stroke-width="{g["slit_ink"]}" stroke-linejoin="round"/>']
     if not simple:
-        d, w, h = sfx_paths("シュン！", 128)
-        s = 7
-        # 右下角、微傾 8 度，白字＋粗黑邊（黑邊先畫、白字蓋上去）
-        tx, ty = 352, 748
-        gg = f'transform="translate({tx} {ty}) rotate(8 {f(w/2)} {f(h/2)})"'
-        parts.append(f'  <g {gg} stroke-linejoin="round">')
-        parts.append(f'    <path d="{d}" fill="{INK}" stroke="{INK}" stroke-width="{2 * s + 8}"/>')
-        parts.append(f'    <path d="{d}" fill="{PAPER}"/>')
-        parts.append("  </g>")
+        parts.extend(sfx_layers())
     # 外框：粗黑邊（漫畫格）
     parts.append(f'  <g clip-path="url(#body)"><rect x="100" y="100" width="824" height="824" rx="184" fill="none" stroke="{INK}" stroke-width="{2 * g['frame']}"/></g>')
     parts.append("</svg>")
