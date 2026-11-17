@@ -5,5 +5,5 @@ background.png
 build/
 dist/
 *.app
-ITER_TASKS.md
+ITER_TASKS*.md
 .DS_Store

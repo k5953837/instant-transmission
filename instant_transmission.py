@@ -17,10 +17,12 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import mmap
 import os
 import queue
 import select
 import signal
+import struct
 import sys
 import threading
 import time
@@ -520,8 +522,82 @@ class Output:
             self.shm = None
 
 
-PREVIEW_WIN = "Instant Transmission (preview)"
+PREVIEW_WIN = "Instant Transmission (preview)"  # 只有 CLI 版的 OpenCV 預覽視窗用；控制模式不開任何視窗
 FX_CHOICES = ("manga", "goku", "classic")
+
+# ---------------------------------------------------------------- 預覽共享檔（控制模式；排版見 docs/PROTOCOL.md「預覽共享檔」）
+# 外殼自己畫原生預覽視窗，引擎只負責把縮小後的輸出畫面寫進記憶體映射檔。全部 little-endian：
+#   [0..64)   檔頭：magic "ITPV"、version、w、h、stride、format(1=BGRA)、slot_size、header_size；seq(u64)@32；寫入端 pid(u32)@40
+#   槽 k（k=0,1）在 64 + k*slot_size：先 32 bytes 中繼資料（state u32、progress f32、countdown u32、保留 u32、時間戳 u64 ms），再是像素
+# 雙槽＋seq 的作法與 vcam_worker 的共享記憶體一樣：幀 s（s≥1）放在槽 s&1，寫入端把新幀寫進「不是最新」的那一槽，寫完才把 seq 設成 s；
+# 讀取端複製前後各讀一次 seq，不相等就丟掉重讀。所以中繼資料與像素一定是同一幀，也沒有任何跨程序的鎖。
+PV_MAGIC = b"ITPV"
+PV_VERSION = 1
+PV_FORMAT_BGRA = 1
+PV_HEADER = 64
+PV_SLOT_HEADER = 32
+PV_WIDTH = 640  # 預覽寬度；高度依輸出比例（1280x720 → 640x360）
+PV_FPS = 15  # 預覽寫入上限（外殼只是給人看，不需要 30fps，也省 CPU）
+PV_STATE = {"live": 0, "charging": 1, "vanishing": 2, "gone": 3, "returning": 4}
+PV_COUNTDOWN = 5  # 重拍背景倒數（含擷取）期間的狀態碼；不是 state 事件的值
+
+
+class PreviewFeed:
+    """預覽共享檔的寫入端。建構時 unlink 舊檔再建新檔（絕不在原檔上截斷：舊讀取端的映射會 SIGBUS）；
+    檔案在 close() 時刪除。建不起來丟 OSError，呼叫端回 error preview_failed。"""
+
+    def __init__(self, path, out_w, out_h):
+        self.path = str(path)
+        self.w = min(PV_WIDTH, out_w)
+        self.h = max(1, round(self.w * out_h / out_w))
+        self.stride = self.w * 4
+        self.slot_size = PV_SLOT_HEADER + self.stride * self.h
+        self.mm = self.seqv = self.pix = None
+        try:
+            os.unlink(self.path)
+        except FileNotFoundError:
+            pass
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o644)
+        try:
+            os.ftruncate(fd, PV_HEADER + 2 * self.slot_size)
+            self.mm = mmap.mmap(fd, 0)
+        except BaseException:
+            self.close()
+            raise
+        finally:
+            os.close(fd)
+        struct.pack_into("<4s7I", self.mm, 0, PV_MAGIC, PV_VERSION, self.w, self.h, self.stride, PV_FORMAT_BGRA, self.slot_size, PV_HEADER)
+        struct.pack_into("<I", self.mm, 40, os.getpid())
+        self.seqv = np.ndarray((1,), np.uint64, buffer=self.mm, offset=32)  # 8 bytes 對齊，一次寫入
+        self.seqv[0] = 0  # 0＝還沒有任何一幀
+        self.pix = [
+            np.ndarray((self.h, self.w, 4), np.uint8, buffer=self.mm, offset=PV_HEADER + k * self.slot_size + PV_SLOT_HEADER)
+            for k in (0, 1)
+        ]
+        self.seq = 0
+
+    def write(self, frame_bgr, state: int, progress: float, countdown: int):
+        """frame_bgr：任意尺寸的 BGR 輸出畫面，縮小後轉 BGRA（alpha=255）直接寫進映射檔，最後才發佈 seq。"""
+        s = self.seq + 1
+        k = s & 1
+        small = cv2.resize(frame_bgr, (self.w, self.h), interpolation=cv2.INTER_AREA)
+        cv2.cvtColor(small, cv2.COLOR_BGR2BGRA, dst=self.pix[k])
+        struct.pack_into(
+            "<IfIIQ", self.mm, PV_HEADER + k * self.slot_size, state, min(1.0, max(0.0, float(progress))), countdown, 0, int(time.time() * 1000)
+        )
+        self.seqv[0] = s  # 像素與中繼資料都寫完才發佈
+        self.seq = s
+
+    def close(self):
+        # numpy 視圖還抓著 mmap 的緩衝，先放掉才能 close（否則 BufferError）
+        self.seqv = self.pix = None
+        if self.mm is not None:
+            self.mm.close()
+            self.mm = None
+        try:
+            os.unlink(self.path)
+        except FileNotFoundError:
+            pass
 
 
 class Control:
@@ -609,42 +685,6 @@ def _load_bg(path, w, h):
     return None if img is None else cv2.resize(img, (w, h))
 
 
-PREVIEW_CLOSE_PUMP_S = 1.0  # destroyWindow 之後要持續「泵」事件迴圈的秒數（實測視窗約 0.3 秒內消失）
-
-
-def _close_preview():
-    """關預覽視窗：先 destroyWindow。macOS 的視窗是非同步（淡出動畫）移除的，要靠事件迴圈跑「一段時間」才會真的消失
-    （實測要約 0.3 秒；只在關掉當下連呼叫幾次 waitKey(1) 只有幾毫秒，之後 show=False 就沒人再泵事件，視窗會永遠留著）。
-    所以這裡不阻塞：呼叫端記下 PREVIEW_CLOSE_PUMP_S 秒的期限，主迴圈每圈 waitKey(1) 直到期限（才不會卡住虛擬鏡頭輸出）。"""
-    try:
-        cv2.destroyWindow(PREVIEW_WIN)
-    except cv2.error:
-        pass
-    cv2.waitKey(1)
-
-
-def _make_accessory():
-    """控制模式：把引擎行程改成 accessory（不進 Dock、不搶選單列、不啟用成前景程式）。
-    OpenCV 第一次開視窗時會把行程設成 Regular（Dock 出現 Python 圖示，關掉視窗後也還在），所以要在第一次 imshow 之後再改。
-    用 ctypes 直接呼叫 NSApplication，不加 pyobjc 依賴；任何失敗都只是保留原行為。"""
-    try:
-        import ctypes
-        objc = ctypes.CDLL("/usr/lib/libobjc.dylib")
-        objc.objc_getClass.restype = ctypes.c_void_p
-        objc.objc_getClass.argtypes = [ctypes.c_char_p]
-        objc.sel_registerName.restype = ctypes.c_void_p
-        objc.sel_registerName.argtypes = [ctypes.c_char_p]
-        send = objc.objc_msgSend
-        send.restype = ctypes.c_void_p
-        send.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        app = send(objc.objc_getClass(b"NSApplication"), objc.sel_registerName(b"sharedApplication"))
-        send.restype = ctypes.c_bool
-        send.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long]
-        send(app, objc.sel_registerName(b"setActivationPolicy:"), 1)  # NSApplicationActivationPolicyAccessory
-    except Exception as e:  # noqa: BLE001
-        print("⚠️ 無法把引擎設成 accessory：", e)
-
-
 def _watch_usr1():
     """外部觸發：kill -USR1 <pid> 等於按 v（方便測試，或綁快捷鍵）。只有 CLI 模式用。
 
@@ -668,7 +708,7 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
         if not args.no_virtual:
             _kill_stale_worker(protect_live=True)  # 有別的引擎在用虛擬鏡頭 → VcamBusy，什麼都不動
 
-    cap = out = None
+    cap = out = feed = None  # feed：控制模式的預覽共享檔寫入端（preview on 才建立）
     try:
         if args.video_file:
             crop = tuple(int(v) for v in args.crop.split(",")) if args.crop else None
@@ -683,7 +723,7 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
         if (W, H) != (args.width, args.height):
             print(f"ℹ️  鏡頭實際解析度 {W}x{H}，輸出會縮放成 {args.width}x{args.height}")
         W, H = args.width, args.height
-        show = (args.preview if ctl else True) and not args.no_preview
+        show = (not ctl) and not args.no_preview  # 只有 CLI 版開 OpenCV 預覽視窗；控制模式的預覽畫面走共享檔（PreviewFeed）
 
         bg = None
         if args.bg:
@@ -711,9 +751,8 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
         n = 0
         progress = 0.0
         rebg = None  # 控制模式的非阻塞重拍：{"t0", "n", "frames"}
-        accessory_set = False  # 控制模式第一次 imshow 之後才能改成 accessory（見 _make_accessory）
-        preview_closing = 0.0  # 關預覽後要持續泵事件迴圈到這個時間點（見 _close_preview）
-        pending: list = []  # 預覽視窗按鍵轉成的指令（控制模式），下一輪迴圈處理
+        feed_path = Path(os.path.abspath(bg_path.parent / "preview.bin"))
+        next_pv = 0.0  # 下一次可以寫預覽的時間（節流到 PV_FPS）
         last_state = None
         last_ok = time.time()
         stalled = False
@@ -728,6 +767,8 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
             ctl.emit("ready", camera=cap.name, pid=os.getpid(), has_bg=bg is not None, fx=args.fx)
             if bg is None:
                 ctl.emit("need_bg")
+            if args.preview and not args.no_preview:
+                ctl.cmds.put(("preview", True))  # --preview：一開始就開預覽（第一圈迴圈處理，送出含 path 的 preview 事件）
         print("🫵  兩指併攏放眉心 → 瞬間移動。再做一次 → 回來。按 v 手動切換、b 重拍背景、q 離開。")
         last_alive = time.time()
         usr1_kq = None if ctl else _watch_usr1()  # 控制模式不監聽 SIGUSR1（外殼走 stdin；main() 已設成忽略）
@@ -745,10 +786,7 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
                     last_alive = now
                     if not out.alive():
                         raise VcamFailed("虛擬鏡頭子程序意外結束")
-                if now < preview_closing:
-                    cv2.waitKey(1)  # 讓 macOS 把已 destroy 的預覽視窗真的移除
-                pending += ctl.drain()
-                for c in pending:
+                for c in ctl.drain():
                     if c[0] == "toggle":
                         if rebg is not None:
                             pass  # 倒數拍背景時不消失
@@ -762,17 +800,25 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
                             anim, gone, remote_toggle[0] = None, False, False
                             progress = 0.0  # 重拍期間不偵測手勢：舊進度留著的話，拍完第一幀會誤報 charging、閃一下光暈
                     elif c[0] == "preview":
+                        if c[1] and feed is None:
+                            try:
+                                feed = PreviewFeed(feed_path, W, H)
+                                next_pv = 0.0
+                            except OSError as e:
+                                print("⚠️ 預覽共享檔建立失敗：", e)
+                                ctl.error("preview_failed", "預覽畫面建立失敗")
+                                ctl.emit("preview", on=False)
+                                continue
+                        elif not c[1] and feed is not None:
+                            feed.close()  # 先停止寫入並刪檔，再回報 on=false
+                            feed = None
                         if c[1]:
-                            show = True
+                            ctl.emit("preview", on=True, path=feed.path, w=feed.w, h=feed.h, format="BGRA")
                         else:
-                            show = False
-                            _close_preview()
-                            preview_closing = now + PREVIEW_CLOSE_PUMP_S
-                        ctl.emit("preview", on=c[1])
+                            ctl.emit("preview", on=False)
                     elif c[0] == "fx":
                         args.fx = c[1]
                         ctl.emit("fx", fx=c[1])
-                pending = []
             ok, frame = cap.read()
             if not ok:
                 if ctl and not stalled and time.time() - last_ok > 5:
@@ -873,6 +919,17 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
                 if state != last_state:
                     last_state = state
                     ctl.emit("state", state=state)
+                if feed is not None and now >= next_pv:
+                    next_pv = max(next_pv + 1.0 / PV_FPS, now)  # 累加式節流：30fps 的來源也能穩定落在 ~15fps
+                    cd = (5 - int(now - rebg["t0"])) if rebg is not None and now - rebg["t0"] < 5 else 0
+                    try:
+                        feed.write(composed, PV_COUNTDOWN if rebg is not None else PV_STATE[state], progress, cd)
+                    except Exception as e:  # noqa: BLE001 — 預覽壞了不能讓會議的輸出跟著停
+                        print("⚠️ 預覽寫入失敗，關閉預覽：", e)
+                        feed.close()
+                        feed = None
+                        ctl.error("preview_failed", "預覽畫面寫入失敗，已關閉預覽")
+                        ctl.emit("preview", on=False)
             if args.stats:
                 stat_n += 1
                 if now - stat_t >= 3:
@@ -891,34 +948,28 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
                     cv2.rectangle(view, (0, H - 8), (int(W * progress), H), (0, 200, 255), -1)
                 cv2.imshow(PREVIEW_WIN, view)
                 key = cv2.waitKey(1) & 0xFF
-                if ctl and not accessory_set:
-                    accessory_set = True
-                    _make_accessory()
-                if key == ord("q") and not ctl:
+                if key == ord("q"):
                     break
                 if key == ord("d"):
                     debug = not debug
-                if key == ord("v"):
-                    if ctl:
-                        pending.append(("toggle",))
-                    elif anim is None:
-                        anim = (now, "in" if gone else "out")
+                if key == ord("v") and anim is None:
+                    anim = (now, "in" if gone else "out")
                 if key == ord("b"):
-                    if ctl:
-                        pending.append(("rebg",))
-                    else:
-                        bg = cv2.resize(capture_background(cap, 5, show, bg_path), (W, H))
-                        bg_use, gain_for = bg, None
+                    bg = cv2.resize(capture_background(cap, 5, show, bg_path), (W, H))
+                    bg_use, gain_for = bg, None
     finally:
         # 收尾期間（含 quit 指令觸發的正常收尾）不讓 SIGTERM／SIGHUP 轉成的 KeyboardInterrupt 打斷清理；
         # 真的卡住時外殼會再送 SIGKILL。
         for _s in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(_s, signal.SIG_IGN)
+        if feed is not None:
+            feed.close()  # 刪掉預覽共享檔（kill -9 時才會殘留，下次 preview on 會先 unlink 再建）
         if out is not None:
             out.close()
         if cap is not None:
             cap.release()
-        cv2.destroyAllWindows()
+        if not ctl:
+            cv2.destroyAllWindows()  # 控制模式沒開過 OpenCV 視窗，不碰 highgui
 
 
 def main() -> int:
@@ -942,7 +993,7 @@ def main() -> int:
     ap.add_argument("--bg", help="指定背景圖檔（預設 background.png）")
     ap.add_argument("--control", action="store_true", help="控制模式：stdin 收指令、stdout 送 @ 事件（見 docs/PROTOCOL.md）")
     ap.add_argument("--data-dir", help="background.png 的讀寫資料夾（預設：程式所在資料夾）")
-    ap.add_argument("--preview", action="store_true", help="控制模式下一開始就顯示預覽視窗")
+    ap.add_argument("--preview", action="store_true", help="控制模式下一開始就開預覽畫面（寫共享檔，由外殼顯示；見 docs/PROTOCOL.md）")
     args = ap.parse_args()
 
     fx.set_palette(args.glow)

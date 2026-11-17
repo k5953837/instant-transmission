@@ -38,7 +38,18 @@ ${=$(engine $D4)} <$TMP/in >$TMP/ev.log 2>$TMP/err.log &
 E=$!; PIDS+=($E)
 exec 3>$TMP/in
 if waitlog '"ready"' $TMP/ev.log 240; then
-  sleep 1; echo toggle >&3
+  sleep 1
+  # 預覽走共享檔：引擎不得開任何視窗、也不得變成一般（Dock 有圖示的）App。整段 toggle／rebg 都開著預覽，順便驗證預覽不影響虛擬鏡頭輸出。
+  echo "preview on" >&3
+  if waitlog '"on": true' $TMP/ev.log 80 && poll 40 0.25 test -s $D4/preview.bin; then
+    pass "preview on → 資料夾出現 preview.bin"
+    build_winlist $TMP/winlist || fail "編不出 winlist（$(cat $TMP/winlist.err)）"
+    sleep 1   # OpenCV 舊行為是第一幀 imshow 後才冒出視窗；多等一下才不會漏看
+    NW=$($TMP/winlist $E | wc -l | tr -d ' ')
+    [[ $NW -eq 0 ]] && pass "控制模式預覽開著：引擎行程沒有任何視窗" || fail "引擎行程有 $NW 個視窗（控制模式不得開 OpenCV 視窗）"
+    [[ "$(app_type $E)" != Foreground ]] && pass "控制模式預覽開著：引擎不是一般 App（沒有 Dock 圖示）" || fail "引擎被 LaunchServices 當成一般 App（Dock 會出現圖示）"
+  else fail "preview on 之後沒有 preview 事件或沒有 preview.bin"; fi
+  echo toggle >&3
   if waitlog '"gone"' $TMP/ev.log 40; then
     sleep 0.5; grab $TMP/gone.jpg
     is_green $TMP/gone.jpg && pass "toggle 後讀回是綠色背景" || fail "toggle 後讀回不是綠色"
@@ -51,6 +62,7 @@ if waitlog '"ready"' $TMP/ev.log 240; then
   waitlog bg_saved $TMP/ev.log 120 || fail "沒等到 bg_saved"
   echo quit >&3; exec 3>&-
   wait $E; [[ $? -eq 0 ]] && pass "quit → exit 0" || fail "quit 後 exit code 非 0"
+  [[ ! -e $D4/preview.bin ]] && pass "quit（預覽開著）→ preview.bin 已刪除" || fail "quit 後 preview.bin 還在"
   leaked_sem $TMP/err.log && fail "quit 後 stderr 有 leaked semaphore 警告" || pass "quit 後沒有 leaked semaphore 警告"
 else
   fail "引擎沒有 ready"; exec 3>&-

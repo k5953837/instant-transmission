@@ -13,11 +13,18 @@
   MOCK_QUIT_DELAY=<秒>                        收到 quit 後等多久才 bye（預設 0）
   MOCK_RUN_FAIL=vcam_failed                  ready 之後（約 0.6 秒）才送該 error（msg 同引擎真實的「虛擬鏡頭子程序意外結束」）+ bye，結束代碼 3
   MOCK_EMIT_ERROR=<code>                      ready 後主動送一個 error 事件（例如 bad_command，不會結束）
+  MOCK_PREVIEW_FAIL=1                        preview on 時假裝預覽檔建不起來：回 error preview_failed + preview on=false
+
+preview on 時會照 docs/PROTOCOL.md「預覽共享檔」把合成畫面（漸層＋會移動的白色直條，640x360 BGRA）以約 15 fps 寫進
+<data-dir>/preview.bin，狀態碼跟著假狀態走（倒數時是 5 並帶 countdown n），讓外殼不接真引擎也能開發預覽視窗。
+只用標準函式庫（mmap／struct），系統 python3 就能跑。
 """
 import argparse
 import json
+import mmap
 import os
 import signal
+import struct
 import sys
 import threading
 import time
@@ -67,6 +74,86 @@ def parse_args(argv):
     return vars(opts)
 
 
+# ---------------------------------------------------------------- 預覽共享檔（排版見 docs/PROTOCOL.md）
+PV_W, PV_H, PV_FPS = 640, 360, 15
+PV_HEADER, PV_SLOT_HEADER = 64, 32
+PV_STRIDE = PV_W * 4
+PV_SLOT_SIZE = PV_SLOT_HEADER + PV_STRIDE * PV_H
+PV_STATE = {"live": 0, "charging": 1, "vanishing": 2, "gone": 3, "returning": 4}
+PV_COUNTDOWN = 5
+
+
+def _synthetic_frames(n=8):
+    """預先做好 n 張 BGRA 畫面（垂直漸層 + 每張往右移的白色直條），之後只複製，不在每幀用純 Python 重算。"""
+    frames = []
+    for k in range(n):
+        rows = []
+        for y in range(PV_H):
+            row = bytearray(PV_STRIDE)
+            for x in range(0, PV_W, 8):  # 8 個像素一塊，夠不均勻又算得快
+                px = bytes((x * 255 // PV_W, y * 255 // PV_H, 120, 255)) * 8
+                row[x * 4 : x * 4 + 32] = px
+            bar = (k * 70) % (PV_W - 40)
+            row[bar * 4 : (bar + 40) * 4] = b"\xff\xff\xff\xff" * 40
+            rows.append(bytes(row))
+        frames.append(b"".join(rows))
+    return frames
+
+
+class PreviewFeed:
+    """假的預覽寫入端：每次 start 都換一個新檔（先 unlink 再建，舊讀取端的映射不會被截斷）；close 停止寫入並刪檔（preview off／結束時）。"""
+
+    def __init__(self, path):
+        self.path = path
+        self.mm = None
+        self.stop = threading.Event()
+        self.thread = None
+        self.frames = None
+
+    def start(self, get_meta):
+        try:
+            os.unlink(self.path)
+        except FileNotFoundError:
+            pass
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o644)
+        try:
+            os.ftruncate(fd, PV_HEADER + 2 * PV_SLOT_SIZE)
+            self.mm = mmap.mmap(fd, 0)
+        finally:
+            os.close(fd)
+        struct.pack_into("<4s7I", self.mm, 0, b"ITPV", 1, PV_W, PV_H, PV_STRIDE, 1, PV_SLOT_SIZE, PV_HEADER)
+        struct.pack_into("<QI", self.mm, 32, 0, os.getpid())  # seq=0（還沒有幀）、寫入端 pid
+        self.frames = self.frames or _synthetic_frames()
+        self.stop.clear()
+        self.thread = threading.Thread(target=self._loop, args=(get_meta,), daemon=True)
+        self.thread.start()
+
+    def _loop(self, get_meta):
+        seq, i = 0, 0
+        while not self.stop.is_set():
+            state, progress, countdown = get_meta()
+            seq += 1
+            off = PV_HEADER + (seq & 1) * PV_SLOT_SIZE  # 寫進「不是最新」的那一槽，寫完才發佈 seq
+            struct.pack_into("<IfIIQ", self.mm, off, state, progress, countdown, 0, int(time.time() * 1000))
+            self.mm[off + PV_SLOT_HEADER : off + PV_SLOT_SIZE] = self.frames[i % len(self.frames)]
+            struct.pack_into("<Q", self.mm, 32, seq)
+            i += 1
+            self.stop.wait(1.0 / PV_FPS)
+
+    def close(self):
+        self.stop.set()
+        if self.thread:
+            self.thread.join(2)  # 寫入緒真的結束之後才關映射、刪檔
+            self.thread = None
+        if self.mm is not None:
+            self.mm.close()
+            self.mm = None
+        try:
+            os.unlink(self.path)
+        except FileNotFoundError:
+            pass
+
+
 class Mock:
     def __init__(self, opts):
         self.opts = opts
@@ -75,6 +162,35 @@ class Mock:
         self.data_dir = opts["data_dir"] or os.getcwd()
         self.bg_path = os.path.join(self.data_dir, "background.png")
         self.counting = False
+        self.count_n = 0  # 倒數目前的 n；0＝不在倒數
+        self.feed = PreviewFeed(os.path.join(self.data_dir, "preview.bin"))
+        self.preview_on = False
+
+    def preview_meta(self):
+        """預覽檔的 (狀態碼, progress, countdown)：倒數期間是 5 並帶 n（對照 docs/PROTOCOL.md 的狀態碼表）。"""
+        if self.counting:
+            return PV_COUNTDOWN, 0.0, self.count_n
+        return PV_STATE[self.state], 0.0, 0
+
+    def set_preview(self, on):
+        if on and not self.preview_on:
+            try:
+                if os.environ.get("MOCK_PREVIEW_FAIL"):
+                    raise OSError("模擬建不起預覽檔")
+                os.makedirs(self.data_dir, exist_ok=True)
+                self.feed.start(self.preview_meta)
+                self.preview_on = True
+            except OSError:
+                emit("error", code="preview_failed", msg="預覽畫面建立失敗")
+                emit("preview", on=False)
+                return
+        elif not on and self.preview_on:
+            self.feed.close()  # 先停止寫入並刪檔，再回報 on=false
+            self.preview_on = False
+        if on:
+            emit("preview", on=True, path=self.feed.path, w=PV_W, h=PV_H, format="BGRA")
+        else:
+            emit("preview", on=False)
 
     def has_bg(self):
         return os.path.exists(self.bg_path)
@@ -106,7 +222,7 @@ class Mock:
                 self.counting = True
                 threading.Thread(target=self.countdown, daemon=True).start()
         elif cmd in ("preview on", "preview off"):
-            emit("preview", on=(cmd == "preview on"))
+            self.set_preview(cmd == "preview on")
         elif cmd.startswith("fx ") and cmd[3:] in ("manga", "goku", "classic"):
             self.fx = cmd[3:]
             emit("fx", fx=self.fx)
@@ -121,8 +237,10 @@ class Mock:
 
     def countdown(self):
         for n in (5, 4, 3, 2, 1):
+            self.count_n = n
             emit("countdown", n=n)
             time.sleep(STEP)
+        self.count_n = 0
         os.makedirs(self.data_dir, exist_ok=True)
         with open(self.bg_path, "wb") as f:
             f.write(b"MOCK-BACKGROUND")
@@ -133,6 +251,7 @@ class Mock:
         if SHUTTING_DOWN.is_set():
             return
         SHUTTING_DOWN.set()
+        self.feed.close()  # 預覽檔在 bye 之前刪掉（kill -9 時才會殘留）
         emit("bye")
         os._exit(code)
 
@@ -175,6 +294,8 @@ def main():
     emit("state", state="live")
     if not mock.has_bg():
         emit("need_bg")
+    if opts["preview"]:
+        mock.set_preview(True)  # --preview：一開始就開預覽（ready 之後送完整的 preview 事件，外殼才拿得到 path）
     run_fail = os.environ.get("MOCK_RUN_FAIL")
     if run_fail:
         def die():

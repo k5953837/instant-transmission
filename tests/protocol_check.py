@@ -9,13 +9,16 @@
   兩者都沒給時以 ready.has_bg 為準。
 - --eof：結尾不送 quit，改關閉 stdin，檢查引擎自行結束。
 事件格式：stdout 一行 `@ ` + 單行 JSON，事件名稱放在 "event" 欄位。
+預覽畫面走記憶體映射檔（docs/PROTOCOL.md「預覽共享檔」），本檔內的 PreviewReader 就是讀取端的參考實作（只用標準函式庫）。
 每項檢查印 PASS/FAIL，有任何 FAIL 就以非 0 結束。
 """
 from __future__ import annotations
 
 import argparse
 import json
+import mmap
 import os
+import struct
 import subprocess
 import sys
 import threading
@@ -33,6 +36,61 @@ TOGGLE_STEPS = (
     ("toggle", "returning", "再 toggle → returning"),
     ("", "live", "→ live"),
 )
+
+
+# 預覽共享檔排版（docs/PROTOCOL.md「預覽共享檔」）：全部 little-endian
+PV_MAGIC = b"ITPV"
+PV_HEADER = 64  # 檔頭固定 64 bytes；seq 在 offset 32
+PV_SLOT_HEADER = 32  # 每個槽先有 32 bytes 的中繼資料，接著才是像素
+PV_STATE_NAMES = {0: "live", 1: "charging", 2: "vanishing", 3: "gone", 4: "returning", 5: "countdown"}
+
+
+class PreviewReader:
+    """預覽共享檔的讀取端（唯讀映射）。read() 回傳一幀完整不撕裂的資料，或 None（還沒有幀／連續撕裂）。"""
+
+    def __init__(self, path: str):
+        self.f = open(path, "rb")
+        self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ)
+        (self.magic, self.version, self.w, self.h, self.stride, self.fmt, self.slot_size, self.header_size) = struct.unpack_from(
+            "<4s7I", self.mm, 0
+        )
+        self.size = len(self.mm)
+
+    def seq(self) -> int:
+        return struct.unpack_from("<Q", self.mm, 32)[0]
+
+    def read(self):
+        for _ in range(5):  # seq 在複製前後不一致＝寫入端繞回來蓋到這一槽，重讀
+            s1 = self.seq()
+            if s1 == 0:
+                return None
+            off = self.header_size + (s1 & 1) * self.slot_size
+            state, progress, countdown, _r, ts = struct.unpack_from("<IfIIQ", self.mm, off)
+            pix = self.mm[off + PV_SLOT_HEADER : off + PV_SLOT_HEADER + self.stride * self.h]
+            if self.seq() == s1:
+                return {"seq": s1, "state": state, "progress": progress, "countdown": countdown, "ts": ts, "pixels": pix}
+        return None
+
+    def close(self):
+        self.mm.close()
+        self.f.close()
+
+
+class StateSampler(threading.Thread):
+    """背景輪詢預覽檔，記下看過的狀態碼與倒數值（驗證狀態碼跟著 toggle／rebg 走）。"""
+
+    def __init__(self, rd: PreviewReader):
+        super().__init__(daemon=True)
+        self.rd, self.states, self.countdowns, self.stop = rd, set(), set(), threading.Event()
+
+    def run(self):
+        while not self.stop.is_set():
+            fr = self.rd.read()
+            if fr:
+                self.states.add(fr["state"])
+                if fr["state"] == 5:
+                    self.countdowns.add(fr["countdown"])
+            time.sleep(0.03)
 
 
 def check(name: str, ok: bool, detail: str = "") -> bool:
@@ -129,6 +187,45 @@ def alive(pid: int) -> bool:
     return bool(st) and not st.startswith("Z")
 
 
+def check_preview_on(ev: dict):
+    """驗證 preview on 事件與預覽共享檔；全部通過回傳 PreviewReader（呼叫端負責 close），否則回 None。"""
+    path = ev.get("path")
+    check("preview 事件含 path/w/h/format", isinstance(path, str) and isinstance(ev.get("w"), int) and isinstance(ev.get("h"), int)
+          and ev.get("format") == "BGRA", f"{ev}")
+    if not isinstance(path, str) or not os.path.isfile(path):
+        check("預覽檔存在", False, str(path))
+        return None
+    check("預覽檔存在", True)
+    w, h = ev["w"], ev["h"]
+    rd = PreviewReader(path)
+    check("檔頭 magic=ITPV、version=1、header_size=64", (rd.magic, rd.version, rd.header_size) == (PV_MAGIC, 1, PV_HEADER),
+          f"{rd.magic} v{rd.version} hdr{rd.header_size}")
+    check("檔頭 w/h/stride 與事件一致（stride=w*4、format=1 BGRA）", (rd.w, rd.h, rd.stride, rd.fmt) == (w, h, w * 4, 1),
+          f"{(rd.w, rd.h, rd.stride, rd.fmt)} vs {(w, h)}")
+    check("檔案大小 = 64 + 2*slot_size", rd.slot_size == PV_SLOT_HEADER + rd.stride * rd.h and rd.size == PV_HEADER + 2 * rd.slot_size,
+          f"size {rd.size} slot {rd.slot_size}")
+    end = time.time() + 8
+    while rd.seq() == 0 and time.time() < end:
+        time.sleep(0.05)
+    s0, t0 = rd.seq(), time.time()
+    check("第一幀在 8 秒內發佈（seq ≥ 1）", s0 >= 1, f"seq={s0}")
+    frames = []
+    while time.time() - t0 < 1.0:
+        fr = rd.read()
+        if fr:
+            frames.append(fr)
+        time.sleep(0.02)
+    s1 = rd.seq()
+    check("約 1 秒內 seq 增加 5～25 幀（節流在 ~15–20 fps）", 5 <= s1 - s0 <= 25, f"{s0} → {s1}")
+    check("讀到完整幀（不撕裂）", bool(frames) and all(len(f["pixels"]) == rd.stride * rd.h for f in frames))
+    pix = frames[-1]["pixels"] if frames else b""
+    check("畫面不是單色", len(set(pix[::4099])) > 3, f"取樣不同值 {len(set(pix[::4099]))}")
+    check("alpha 一律 255", bool(pix) and pix[3::4].count(255) == len(pix) // 4)
+    check("狀態碼在 0..5、progress 在 0..1",
+          bool(frames) and all(f["state"] in PV_STATE_NAMES and 0.0 <= f["progress"] <= 1.0 for f in frames))
+    return rd
+
+
 def run(args, cmd: list[str]) -> None:
     """跑完所有檢查；結束代碼由 finish() 直接 sys.exit。"""
     eng = Engine(cmd)
@@ -180,15 +277,18 @@ def _run(args, eng: Engine) -> None:
     e, _ = eng.wait_ev("fx", 5, m, fx="goku")
     check("fx goku → fx 事件", e is not None)
 
-    # 4. preview
+    # 4. preview：引擎不開任何視窗，只把縮小的畫面寫進記憶體映射檔
     m = eng.mark()
     eng.send("preview on")
     e, _ = eng.wait_ev("preview", 8, m, on=True)
     check("preview on → preview on=true", e is not None)
-    m = eng.mark()
-    eng.send("preview off")
-    e, _ = eng.wait_ev("preview", 8, m, on=False)
-    check("preview off → preview on=false", e is not None)
+    rd = sampler = None
+    rd_path = e.get("path") if e else None
+    if e is not None:
+        rd = check_preview_on(e)
+    if rd is not None:
+        sampler = StateSampler(rd)
+        sampler.start()
 
     kids_before = descendants(root_pid)
 
@@ -204,6 +304,8 @@ def _run(args, eng: Engine) -> None:
             found = e is not None
             start = i if found else start
             check(f"{label}：{desc}", found)
+            if found and state == "gone":
+                time.sleep(0.5)  # 停一下：預覽檔 ~15 fps，gone 太短會來不及寫進去讓取樣看到
 
     def rebg():
         m = eng.mark()
@@ -235,6 +337,38 @@ def _run(args, eng: Engine) -> None:
         rebg()
         toggle_round("rebg 後")
 
+    # 5b. 預覽狀態碼：上面 toggle／rebg 期間一路開著預覽，狀態碼要跟著走
+    if sampler is not None:
+        sampler.stop.set()
+        sampler.join(1)
+        seen = {PV_STATE_NAMES.get(c, c) for c in sampler.states}
+        need = {"vanishing", "gone", "returning", "countdown"}
+        check("預覽檔狀態碼涵蓋 vanishing/gone/returning/countdown", need <= seen, f"看到 {sorted(map(str, seen))}")
+        check("預覽檔倒數值含 5（且都在 0..5）", 5 in sampler.countdowns and sampler.countdowns <= set(range(6)), f"{sorted(sampler.countdowns)}")
+    m = eng.mark()
+    eng.send("preview off")
+    e, _ = eng.wait_ev("preview", 8, m, on=False)
+    check("preview off → preview on=false", e is not None)
+    if rd is not None:
+        check("preview off 後預覽檔已刪除", not os.path.exists(rd_path), rd_path)
+        time.sleep(0.4)  # 讓寫入端停穩（讀取端的映射在檔案被刪後仍有效，seq 凍結）
+        s0 = rd.seq()
+        time.sleep(1.0)
+        check("preview off 後 seq 不再增加", rd.seq() == s0, f"{s0} → {rd.seq()}")
+        rd.close()
+    m = eng.mark()
+    eng.send("preview on")
+    e, _ = eng.wait_ev("preview", 8, m, on=True)
+    ok2 = False
+    pv_path = e.get("path") if e else None
+    if pv_path and os.path.isfile(pv_path):
+        rd2 = PreviewReader(pv_path)
+        time.sleep(1.0)
+        ok2 = rd2.seq() >= 3
+        rd2.close()
+    check("preview 再開 → 新的檔案 seq 又開始增加", ok2)
+    # 預覽開著就結束（下面第 6 節）：引擎收尾要把預覽檔刪掉
+
     # 6. 結束
     kids = sorted(set(kids_before) | set(descendants(root_pid)))
     if args.eof:
@@ -253,6 +387,7 @@ def _run(args, eng: Engine) -> None:
     with eng.cv:
         last = eng.events[-1]["event"] if eng.events else None
     check("最後一個事件是 bye", last == "bye", f"最後是 {last}")
+    check("結束後預覽檔已刪除", not (pv_path and os.path.exists(pv_path)), str(pv_path))
     deadline = time.time() + 4
     left = [p for p in kids if alive(p)]
     while left and time.time() < deadline:

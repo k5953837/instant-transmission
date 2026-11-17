@@ -262,7 +262,7 @@ front_is_ours() {
 # LaunchServices 還不認得這個行程（例如引擎還沒開過任何視窗）時印空字串。
 app_type() { lsappinfo info -only ApplicationType -app "$1" 2>/dev/null | command sed -n 's/^"ApplicationType"="\(.*\)"$/\1/p'; }
 # no_dock_icon <pid>：這個行程已被 LaunchServices 認得、而且不是一般（Foreground）App——也就是 Dock 不會有它的圖示。
-# 要求「認得」是為了不讓「查不到」被當成通過；引擎的 OpenCV 視窗會把行程設成 Foreground，要等 _make_accessory 改成 accessory 才算過，所以呼叫端用 poll 等它。
+# 要求「認得」是為了不讓「查不到」被當成通過（引擎還沒被 LaunchServices 登記時 app_type 是空字串，所以呼叫端用 poll 等它）。控制模式的引擎不開 OpenCV 視窗，不會被設成 Foreground。
 no_dock_icon() { local t; t=$(app_type "$1"); [[ $t == UIElement || $t == BackgroundOnly ]]; }
 # dock_report <pid>…：印出「pid=類型」給失敗訊息用
 dock_report() { local p; for p in "$@"; do printf 'pid %s=%s ' "$p" "$(app_type "$p")"; done; }
