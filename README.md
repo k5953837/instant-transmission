@@ -3,7 +3,17 @@
 食指＋中指併攏放在眉心，停 0.8 秒 → 你在 Google Meet 裡「咻」地消失，只剩空房間。
 再做一次 → 瞬間移動回來。靈感來自 [Nicovic17/vanish_webcam](https://github.com/Nicovic17/vanish_webcam) 的 Goku 模式。
 
-## 每次開會
+## Mac app（推薦）：「瞬間移動.app」
+1. 安裝／更新：`scripts/build_app.sh`（建置引擎＋外殼、簽章、裝到 `/Applications/瞬間移動.app`；只改外殼時加 `--skip-engine`）
+2. 開會前從 Spotlight／Launchpad 打開「瞬間移動」→ 畫面中央提示「輸出中＋鏡頭名」（第一次會問相機權限，按允許）
+3. 進 Google Meet，鏡頭選「OBS Virtual Camera」→ 兩指放眉心消失、再一次回來
+- `⌃⌥⌘T` 消失／出現；`⌃⌥⌘M` 在游標處叫出選單（選單列太擠、圖示被擠掉時用）
+- 選單：開始／停止、消失／出現、重拍背景（倒數 5 秒）、鏡頭、特效、顯示預覽、登入時啟動（登入只待命、不開鏡頭）、結束
+- 背景圖：`~/Library/Application Support/瞬間移動/background.png`；記錄檔：`~/Library/Logs/瞬間移動/engine.log`
+- 架構：Swift 選單列外殼（`app/`）用 stdin／stdout 控制 PyInstaller 打包的引擎（`packaging/`），協定見 `docs/PROTOCOL.md`
+- 測試（會操作畫面、虛擬鏡頭，**別在使用電腦時跑**）：`tests/e2e_app.sh <reel>`、`tests/e2e_menu.sh <reel>`、`app/tests/lifecycle_test.sh`、`tests/test_control.sh <reel>`
+
+## 終端機版：每次開會
 1. **先**跑 `./run.sh --new-bg` → 倒數 5 秒內離開畫面，拍空房間背景（之後 `./run.sh` 會沿用）
 2. **再**進 Google Meet → 鏡頭選「OBS Virtual Camera」（2026-11-16 實測 Chrome 預設就選它），關掉 Meet 的背景／取景特效
    - 順序很重要：先進 Meet 才開程式，Meet 可能只顯示頭像；這時退出重進會議
