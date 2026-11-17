@@ -912,13 +912,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if hintAction {
                 hintLine.title = hint
                 hintLine.attributedTitle = Self.warningTitle(hint)
+                hintLine.view = nil
+                hintLine.image = Self.warningIcon
             } else {
                 // view 模式先清掉舊的橘色字串、再設 title：清 attributedTitle 不能排在 title 之後，免得把輔助使用要讀的 title 一起清掉
                 hintLine.attributedTitle = nil
                 setNote(hintLine, detailView, hint)
+                hintLine.view = detailView
+                hintLine.image = nil
             }
-            hintLine.view = hintAction ? nil : detailView
-            hintLine.image = hintAction ? Self.warningIcon : nil
         } else {
             hintLine.isHidden = true
         }

@@ -26,6 +26,8 @@ LIVE_STD_MIN=5
 # 實測（本機）：新讀回的待機圖 vs 參考圖 0.0；另一次（/tmp 舊檔）0.0；待機圖重新壓成 JPEG q30／q60 約 0.9／0.7；
 # 影片真實畫面（708 幀、每 35 幀取樣）最小 68.4、最大 103.4。門檻 10 離兩邊都有一個數量級的餘裕。重拍參考圖時要在沒有引擎、OBS Studio 沒開的情況下抓。
 OBS_PLACEHOLDER_MAD_MAX=10
+# 參考圖是第三方（OBS）的畫面：升級 OBS 後若待機圖變了，要在「沒有引擎在跑、OBS Studio 沒開」時用 grab 重拍、縮成 64x36 存回 fixtures/；
+# 自我檢查：is_green 對參考圖本身應回 5（見 placeholder_selfcheck）。
 OBS_PLACEHOLDER=${OBS_PLACEHOLDER:-${${(%):-%x}:A:h}/fixtures/obs_placeholder_64x36.png}
 # is_green <jpg>：整張平均色是不是綠色（g>120 且比 b、r 都高 60 以上）；平均色（不是綠色時再加亮度標準差）印到 stderr。
 # 先縮成 64x36 再算，亮度標準差只在「不是綠色」時才算。
@@ -56,19 +58,22 @@ sys.exit(3)" "$1" "$LIVE_STD_MIN" "$OBS_PLACEHOLDER" "$OBS_PLACEHOLDER_MAD_MAX"
 # is_live <jpg>：讀得到圖、不是綠色背景板、不是 OBS 待機圖、而且有紋理（真實畫面）才回 0（只認 is_green 的結束碼 3）；平均色與標準差印到 stderr
 is_live() { is_green "$1"; (( $? == 3 )); }
 
+# placeholder_selfcheck：參考圖自己要被認成 OBS 待機圖（結束碼 5）；不是就代表參考圖或判斷壞了，所有「真實畫面」檢查都不可信。
+placeholder_selfcheck() { is_green "$OBS_PLACEHOLDER" 2>/dev/null; (( $? == 5 )); }
+
 # readback <green|live> <out.jpg> <次數> [讀圖指令…]：讀回畫面直到是（green）或不是（live）背景板綠色；每次間隔 0.5 秒（最後一次之後不睡）。
 # 讀圖指令預設 grab（最後一個參數會是 <out.jpg>），可換成 `grab_stable live` 這類。判斷的說明（平均色與標準差）放在 $READBACK_WHY。
 # 結束碼：0 符合；1 讀得到圖但不符合；2 最後一次連圖都沒讀到（讀圖指令失敗）。
 # is_green 讀不到圖時回 2：不能把「讀不到」當成 live（真實畫面）；回 5 時 $READBACK_WHY 會寫「OBS 待機圖（沒有引擎在輸出）」。
 readback() {
-  local kind=$1 out=$2 tries=$3 i why rc=2 irc
+  local kind=$1 out=$2 tries=$3 i why rc=2 irc want=3
+  [[ $kind == green ]] && want=0   # is_green 的結束碼：0 綠色、3 真實畫面
   local -a grabber=(grab)
   (( $# > 3 )) && grabber=("${@:4}")
   for ((i = 0; i < tries; i++)); do
     if "${grabber[@]}" "$out"; then
       why=$(is_green "$out" 2>&1); irc=$?
-      if [[ $kind == green ]]; then (( irc == 0 )) && { READBACK_WHY=$why; return 0; }
-      else (( irc == 3 )) && { READBACK_WHY=$why; return 0; }; fi
+      (( irc == want )) && { READBACK_WHY=$why; return 0; }
       rc=1
     else
       why="讀不到虛擬鏡頭"; rc=2
@@ -163,6 +168,7 @@ preflight_app() {
   # 測試沒設 IT_TEST_CONTROL 時，外殼啟動會真的請 OBS Studio 結束：別替使用者關掉正在錄影／直播的 OBS
   [[ "$(osascript -e 'application id "com.obsproject.obs-studio" is running' 2>/dev/null)" == true ]] \
     && { echo "OBS Studio 正在執行（App 啟動時會請它結束），先自己關掉再測"; exit 2; }
+  placeholder_selfcheck || { echo "OBS 待機圖參考圖（$OBS_PLACEHOLDER）沒被認成待機圖：參考圖或 is_green 壞了，真實畫面檢查不可信"; exit 2; }
   return 0
 }
 # kill_owned_app：清理用。只能在 preflight_app 通過之後呼叫（保證測試開始時沒有任何實例，現在剩下的都是本測試開的，--kill 才不會收到使用者的）
