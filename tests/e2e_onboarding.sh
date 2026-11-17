@@ -56,12 +56,10 @@ has_st() { command grep -q -- "$1" "$STATUS" 2>/dev/null; }
 st_count() { count_lines "$1" "$STATUS"; }
 # 引導視窗：外殼擁有、在螢幕上、一般層級（layer 0）、寬 >= 400（預覽視窗與引導視窗都是 layer 0；這個測試沒勾「顯示預覽」，所以只會是引導）。
 # 有螢幕錄製權限時標題讀得到，一定要符合「使用教學」；沒權限時標題是空的，只靠大小與層級。
-onboarding_windows() { app_wins "$1" | awk '$2 == 0 && $3 == 1 && $7 >= 400 && (NF < 9 || index($0, "使用教學"))' | wc -l | tr -d ' '; }
+onboarding_windows() { win_count "$1" 400 "使用教學"; }
 onboarding_win_up() { (( $(onboarding_windows "$1") > 0 )); }
 onboarding_win_gone() { (( $(onboarding_windows "$1") == 0 )); }
-engine_window_count() { app_wins "$1" | wc -l | tr -d ' '; }
-off_events_above() { (( $(st_count '^EVENT preview 0') > $1 )); }   # 引擎確認 preview off 的累計次數超過 n
-frames_advanced() { command grep '^EVENT preview_frame ' "$STATUS" | awk '{a[++i]=$3} END{exit !(i >= 2 && a[i] > a[1])}'; }
+# engine_window_count、off_events_above、frames_advanced 在 lib.sh
 
 # ---------- 啟動 ----------
 open -n --env "IT_DATA_DIR=$DATA" --env "IT_TEST_STATUS=$STATUS" --env "IT_TEST_CONTROL=$FIFO" \

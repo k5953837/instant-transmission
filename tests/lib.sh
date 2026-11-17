@@ -196,6 +196,11 @@ wait_row1() { poll $(( $2 * 4 )) 0.25 row1_event_has "$1"; }
 wait_last() { poll $(( $2 * 4 )) 0.25 last_is "$1"; }
 # wait_count <state> <大於這個數> <逾時秒>：等某狀態事件的累計次數超過 base
 wait_count() { poll $(( $3 * 4 )) 0.25 count_above "$1" "$2"; }
+# off_events_above <n>：引擎確認 preview off（EVENT preview 0）的累計次數超過 n
+off_events_above() { (( $(count_lines "^EVENT preview 0" "$STATUS") > $1 )); }
+# frames_advanced [base]：預覽畫面在更新——狀態檔裡 EVENT preview_frame <seq>（每 15 幀記一次）至少兩筆、最後一筆的 seq 比第一筆大。
+# base 是「之前已有的 preview_frame 行數」，只算它之後新增的（每次開預覽 seq 會重來）；沒給就算全部。
+frames_advanced() { command grep '^EVENT preview_frame ' "$STATUS" | tail -n +$(( ${1:-0} + 1 )) | awk '{a[++i]=$3} END{exit !(i >= 2 && a[i] > a[1])}'; }
 # grab_stable <want> <out.jpg>：讀回一張，且讀回前後狀態沒有變動、最後狀態就是 want 才算數（回 0）
 grab_stable() {
   local n0 n1
@@ -225,6 +230,11 @@ hud_win() { _win_where hud "$1"; }
 hud_up() { hud_win "$1" >/dev/null; }
 menu_win_up() { menu_win "$1" >/dev/null; }
 no_menu_win() { ! menu_win "$1" >/dev/null; }
+# win_count <pid> <最小寬> <標題片段>：屬於 pid、在螢幕上、一般層級（layer 0）、寬 >= 最小寬的視窗數。
+# 有螢幕錄製權限時標題讀得到，就一定要含「標題片段」；沒權限時系統不給別的程式的視窗標題（空的、NF < 9），只靠大小與層級判斷。
+win_count() { app_wins "$1" | awk -v minw="$2" -v title="$3" '$2 == 0 && $3 == 1 && $7 >= minw && (NF < 9 || index($0, title))' | wc -l | tr -d ' '; }
+# engine_window_count <引擎 pid>：引擎行程擁有的視窗總數（控制模式不開任何視窗，應該是 0）
+engine_window_count() { app_wins "$1" | wc -l | tr -d ' '; }
 
 # menu_cancel：把選單關掉（開著的選單會擋住 App 的結束事件）；選單本來就是關的也沒關係。兩種選單都要處理：
 #   1. 選單列圖示的選單：AX 的 AXCancel。

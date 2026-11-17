@@ -327,13 +327,14 @@ enum RenderUI {
     // MARK: 引導各步驟
 
     final class StubHost: OnboardingHost {
-        var obRunning = true, obIsGone = false, obHasBackground = false
+        var obRunning = true, obHasBackground = false, obBgSaveFailed = false
+        var obEngineState = EngineState.live
         var obCountdown: Int?
         var obProblem: String?
         func obEnsureEngine() {}
         func obRequestRebg() {}
         func obToggleVanish() {}
-        func obWantsPreview(_ on: Bool) {}
+        func obDemandChanged() {}
         func obDidClose() {}
     }
 
@@ -350,6 +351,7 @@ enum RenderUI {
             C(name: "onboarding-1-denied", model: m(1) { $0.camera = .denied }, state: 0, progress: 0, cd: 0, person: true, hand: false),
             C(name: "onboarding-2-ready", model: m(2) { $0.engineReady = true; $0.camera = .authorized }, state: 0, progress: 0, cd: 0, person: true, hand: false),
             C(name: "onboarding-2-keepbg", model: m(2) { $0.engineReady = true; $0.hasBackground = true; $0.camera = .authorized }, state: 0, progress: 0, cd: 0, person: true, hand: false),
+            C(name: "onboarding-2-bgfailed", model: m(2) { $0.engineReady = true; $0.bgSaveFailed = true; $0.camera = .authorized }, state: 0, progress: 0, cd: 0, person: true, hand: false),
             C(name: "onboarding-2-countdown", model: m(2) { $0.engineReady = true; $0.countdown = 3; $0.camera = .authorized }, state: 5, progress: 0, cd: 3, person: true, hand: false),
             C(name: "onboarding-3-try", model: m(3) { $0.engineReady = true; $0.camera = .authorized }, state: 1, progress: 0.55, cd: 0, person: true, hand: true),
             C(name: "onboarding-3-success", model: m(3) { $0.engineReady = true; $0.succeeded = true; $0.camera = .authorized }, state: 3, progress: 0, cd: 0, person: false, hand: false),

@@ -18,15 +18,16 @@ import AppKit
 ///   啟動提示（HUD）顯示時寫 `EVENT hud <一行文字>`，⌃⌥⌘M／`popup` 叫出選單時寫 `EVENT popup`，主選單關閉時寫 `EVENT menu_closed`。
 /// - `IT_TEST_HUD_HOLD=<秒>`：覆蓋 HUD 的停留秒數（截圖用，免得 2.2 秒內來不及抓）。
 /// - `IT_TEST_APPEARANCE=dark|light`：只把這個 App 自己的視窗（選單、HUD、預覽、引導）改成深色／淺色，不動系統外觀。
-/// - `IT_TEST_ONBOARDING=force|skip`：force＝啟動時一定顯示第一次使用引導；skip＝一定不顯示（`--login` 啟動兩者都不顯示）。
-///   沒設時只在第一次手動啟動（沒有 `--login`、`onboardingDone` 沒記過）顯示；測試用的設定存在獨立網域，乾淨網域就是「第一次」，
-///   所以測試的啟動輔助函式（lifecycle_test、e2e_app、e2e_menu、shots_ui）一律明確傳 skip，免得引導視窗干擾既有案例。
+/// - `IT_TEST_ONBOARDING=force|skip|unset`：force＝啟動時一定顯示第一次使用引導；skip＝一定不顯示（`--login` 啟動兩者都不顯示）；
+///   unset＝走真正的「第一次啟動」判斷（沒有 `--login`、`onboardingDone` 沒記過才顯示；測試用的設定存在獨立網域，乾淨網域就是「第一次」）。
+///   **測試模式（有 IT_TEST_CONTROL 或 IT_TEST_STATUS）沒設時預設 skip**；測試的啟動輔助函式仍明確傳值（lifecycle_test、e2e_app、e2e_menu、shots_ui）。
+///   正常使用（沒有測試環境變數）沒設就是 unset 的行為。
 /// - `IT_TEST_CAMERA_AUTH=authorized|denied|notDetermined`：**只有 IT_TEST_CONTROL 啟用時**才生效；引導第 1 步的相機權限
 ///   改用這個值，「允許相機」「打開系統設定」只寫 EVENT、不會真的跳系統視窗（notDetermined 按下去視為授權）。
 ///
 /// 預覽與引導寫進狀態檔的事件：`EVENT preview_window open|close`、`EVENT preview_frame <seq>`（每 15 幀一次，含第一幀）、
 /// `EVENT onboarding step <n>`／`success`（第 3 步偵測到 gone）／`done`（按「完成」）／`close`（視窗關閉，含中途關）／
-/// `request_camera`／`open_settings`（相機權限動作被模擬時）。
+/// `request_camera`／`open_settings`（相機權限動作被模擬時）／`bg_save_failed`（第 2 步顯示「背景沒存成功」提示的那一刻）。
 /// 控制通道另有：`preview`（等於選單「顯示預覽」）、`preview close`（等於使用者按預覽視窗的關閉鈕）、
 /// `onboarding`（等於選單「使用教學…」）、`onboarding next`（目前這步的主要按鈕）、`onboarding keep`（第 2 步「沿用現有背景」）、
 /// `onboarding close`（使用者按關閉鈕）。
@@ -50,8 +51,15 @@ enum TestHooks {
         default: return nil
         }
     }()
-    /// `force`／`skip`／nil（見上面的說明）。
-    static let onboardingMode = envPath("IT_TEST_ONBOARDING")
+    /// `force`／`skip`／nil（見上面的說明）。測試模式（`logging`）下沒設就是 skip，新的測試輔助函式忘了傳也不會被引導視窗干擾；
+    /// 要走真正的「第一次啟動」判斷請明確傳 `unset`。
+    static let onboardingMode: String? = {
+        switch envPath("IT_TEST_ONBOARDING") {
+        case "unset": return nil
+        case let mode?: return mode
+        case nil: return logging ? "skip" : nil
+        }
+    }()
     static let cameraAuthOverride: String? = enabled ? envPath("IT_TEST_CAMERA_AUTH") : nil
     static let engineOverride = envPath("IT_ENGINE")
     static let engineArgs: [String] = (envPath("IT_ENGINE_ARGS") ?? "").split(separator: " ").map(String.init)
@@ -59,11 +67,13 @@ enum TestHooks {
     static var isolated: Bool { enabled || dataDirOverride != nil }
 
     private static let statusPath = envPath("IT_TEST_STATUS")
+    /// 測試鉤子或狀態檔有啟用（有人在看記錄；沒啟用時 `log` 什麼都不做）。
+    static var logging: Bool { enabled || statusPath != nil }
     private static let statusQueue = DispatchQueue(label: "it.test.status")
 
     /// 附加一行到狀態檔（多執行緒安全）。沒啟用測試模式也沒設 IT_TEST_STATUS 時什麼都不做，`line` 也不會被組出來（autoclosure）。
     static func log(_ message: @autoclosure () -> String) {
-        guard enabled || statusPath != nil else { return }
+        guard logging else { return }
         let line = message().replacingOccurrences(of: "\n", with: " ")   // 狀態檔一行一筆：文案裡的換行（例如記錄檔路徑獨立一行）轉成空白
         NSLog("test: %@", line)
         guard let path = statusPath else { return }

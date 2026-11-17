@@ -93,10 +93,11 @@ new_case() {
     defaults delete "$SUITE" 2>/dev/null
 }
 launch_shell() { # launch_shell [App 參數…]（例如 --login）；IT_TEST_HUD_HOLD 這類額外環境變數由呼叫端 export
-    # 第一次使用引導：預設明確傳 skip（既有案例不被引導視窗干擾）；ONBOARD_MODE=force 強制顯示、=unset 不傳（走真正的「第一次啟動」判斷）。
+    # 第一次使用引導：預設明確傳 skip（既有案例不被引導視窗干擾）；ONBOARD_MODE=force 強制顯示、=unset 傳 unset（走真正的「第一次啟動」判斷）、
+    # =omit 完全不傳（驗證「測試模式沒設就是 skip」，見 p5）。外殼在測試模式沒設時預設 skip，所以要走第一次啟動判斷一定要傳 unset。
     # 相機權限：預設 authorized（引導第 1 步自動跳過）；CAMERA_AUTH=denied|notDetermined 模擬其他狀態（只在測試鉤子啟用時生效，不會跳系統視窗）。
     local ob=()
-    [[ "${ONBOARD_MODE:-skip}" != unset ]] && ob=("IT_TEST_ONBOARDING=${ONBOARD_MODE:-skip}")
+    [[ "${ONBOARD_MODE:-skip}" != omit ]] && ob=("IT_TEST_ONBOARDING=${ONBOARD_MODE:-skip}")
     env ${ob[@]+"${ob[@]}"} IT_TEST_CAMERA_AUTH="${CAMERA_AUTH:-authorized}" \
     IT_TEST_CONTROL="$FIFO" IT_TEST_STATUS="$STATUS" \
     IT_ENGINE="$PY" IT_ENGINE_ARGS="-u $MOCK --tag $TAG" \
@@ -115,7 +116,7 @@ end_case() { # 收掉這個案例殘留的外殼與引擎，清掉 MOCK_* 設定
     pkill -9 -f -- "--tag $TAG" 2>/dev/null
     exec 9>&-
     unset MOCK_FAIL MOCK_FAIL_ONCE MOCK_FAIL_DELAY MOCK_EXIT_DELAY MOCK_READY_DELAY MOCK_QUIT_DELAY \
-          MOCK_IGNORE_QUIT MOCK_EMIT_ERROR MOCK_RUN_FAIL MOCK_LOG MOCK_STEP MOCK_PREVIEW_FAIL \
+          MOCK_IGNORE_QUIT MOCK_EMIT_ERROR MOCK_RUN_FAIL MOCK_LOG MOCK_STEP MOCK_PREVIEW_FAIL MOCK_BG_FAIL \
           IT_DATA_DIR ONBOARD_MODE CAMERA_AUTH
 }
 
@@ -355,7 +356,7 @@ frame_seqs() { grep '^EVENT preview_frame ' "$STATUS" | awk '{print $3}' | tr '\
 frame_count() { count_lines '^EVENT preview_frame ' "$STATUS"; }
 st_count() { count_lines "$1" "$STATUS"; }                       # st_count <pattern>
 st_is() { [[ "$(st_count "$1")" == "$2" ]]; }                    # st_is <pattern> <次數>
-mock_cmds() { grep -c -- "^CMD $1\$" "$MOCK_LOG" 2>/dev/null || true; }
+mock_cmds() { count_lines "^CMD $1\$" "$MOCK_LOG"; }
 mock_is() { [[ "$(mock_cmds "$1")" == "$2" ]]; }                 # mock_is <指令> <次數>
 has_st() { grep -q -- "$1" "$STATUS" 2>/dev/null; }
 has_mock() { grep -q -- "$1" "$MOCK_LOG" 2>/dev/null; }
@@ -518,9 +519,37 @@ case_p() { # 第一次啟動判斷：沒設 IT_TEST_ONBOARDING 時，乾淨網�
     sleep 2.5
     check "p4 --login 即使強制顯示也不顯示（登入時啟動不打擾）" "$(grep onboarding "$STATUS" | tr '\n' ';')" st_is '^EVENT onboarding step' 0
     end_case
+
+    new_case p5; export IT_DATA_DIR="$CASE_DIR/data" ONBOARD_MODE=omit
+    launch_shell
+    wait_phase running 8 || fail "p5 前置：沒進入執行中" "$(status_last)"
+    sleep 1.5                                    # 負面檢查：不該自動跳引導
+    check "p5 測試模式沒設 IT_TEST_ONBOARDING（乾淨網域＝第一次）→ 預設 skip、不顯示引導" "$(grep onboarding "$STATUS" | tr '\n' ';')" \
+        st_is '^EVENT onboarding' 0
+    end_case
 }
 
-case_a; case_b; case_c; case_d; case_e; case_f; case_g; case_h; case_i; case_j; case_k; case_l; case_m; case_n; case_o; case_p
+case_q() { # 第 2 步背景存檔失敗：顯示一行提示、主要按鈕仍可按（重按＝重試，mock 收到第二次 rebg）、不會跳到第 3 步
+    new_case q; export IT_DATA_DIR="$CASE_DIR/data" ONBOARD_MODE=force MOCK_STEP=0.1 MOCK_BG_FAIL=1
+    launch_shell
+    poll 120 0.25 has_st '^EVENT onboarding step 2' || fail "q 前置：沒有第 2 步" "$(grep onboarding "$STATUS" | tr '\n' ';')"
+    wait_phase running 8 || fail "q 前置：沒進入執行中" "$(status_last)"
+    ctl "onboarding next"                        # 開始倒數（送 rebg）；mock 倒數結束後回 bg_save_failed
+    check "q1 背景沒存成功 → 第 2 步出現提示（EVENT onboarding bg_save_failed）" "$(grep -E 'onboarding|row1' "$STATUS" | tail -6 | tr '\n' ';')" \
+        poll 80 0.25 has_st '^EVENT onboarding bg_save_failed'
+    sleep 0.5
+    local ok=0
+    [[ "$(st_count '^EVENT onboarding step 3')" == 0 && ! -e "$IT_DATA_DIR/background.png" && "$(phase)" == running ]] && ok=1
+    check "q1b 留在第 2 步（沒有第 3 步、沒有背景檔）、外殼仍在執行中" "$(grep onboarding "$STATUS" | tr '\n' ';') 階段=$(phase)" [ "$ok" = 1 ]
+    ctl "onboarding next"                        # 主要按鈕仍可按：重試
+    check "q2 重按「開始倒數」＝重試：mock 第二次收到 rebg" "mock=$(grep '^CMD' "$MOCK_LOG" | tr '\n' ';')" \
+        poll 40 0.25 mock_is rebg 2
+    check "q2b 再失敗時提示再出現一次（倒數開始時舊提示已清掉）" "bg_save_failed 次數=$(st_count '^EVENT onboarding bg_save_failed')" \
+        poll 80 0.25 st_is '^EVENT onboarding bg_save_failed' 2
+    end_case
+}
+
+case_a; case_b; case_c; case_d; case_e; case_f; case_g; case_h; case_i; case_j; case_k; case_l; case_m; case_n; case_o; case_p; case_q
 
 echo "----"
 if ((FAILS == 0)); then echo "ALL PASS"; else echo "$FAILS FAIL"; fi

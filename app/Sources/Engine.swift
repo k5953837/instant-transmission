@@ -16,6 +16,50 @@ struct LineBuffer {
     }
 }
 
+/// 引擎的畫面狀態（docs/PROTOCOL.md）：`state` 事件的字串與預覽共享檔槽內的狀態碼是同一組（0…4），
+/// `countdown` 只存在於預覽槽（碼 5：重拍背景倒數與擷取期間），不會從 `state` 事件來。
+/// 各處的**用詞**（選單狀態列、預覽狀態列、引導）各自決定，這裡只放共通的判斷與字形。
+enum EngineState: Equatable {
+    case live, charging, vanishing, gone, returning, countdown
+
+    /// 預覽槽的狀態碼；不認得的碼回 nil。
+    init?(code: UInt32) {
+        switch code {
+        case 0: self = .live
+        case 1: self = .charging
+        case 2: self = .vanishing
+        case 3: self = .gone
+        case 4: self = .returning
+        case 5: self = .countdown
+        default: return nil
+        }
+    }
+
+    /// `state` 事件的字串；不認得的字串（以及只在預覽槽才有的 countdown）回 nil。
+    init?(event: String) {
+        switch event {
+        case "live": self = .live
+        case "charging": self = .charging
+        case "vanishing": self = .vanishing
+        case "gone": self = .gone
+        case "returning": self = .returning
+        default: return nil
+        }
+    }
+
+    /// 已消失或消失中（選單顯示「出現」、圖示改成虛線人像）。
+    var isGone: Bool { self == .gone || self == .vanishing }
+
+    /// 字形沿用選單列的語彙：輸出中（含集氣、出現中）＝live、消失（含消失中）＝gone、倒數／等待＝standby。
+    var glyph: MenubarGlyph {
+        switch self {
+        case .live, .charging, .returning: return .live
+        case .vanishing, .gone: return .gone
+        case .countdown: return .standby
+        }
+    }
+}
+
 /// 一個引擎子程序。協定見 docs/PROTOCOL.md：stdin 送指令、stdout 收 `@ ` 開頭的 JSON 事件。
 /// 事件名稱放在 JSON 的 "event" 欄位（與 tests/protocol_check.py 一致）。
 ///

@@ -86,19 +86,12 @@ import cv2,sys,numpy as np
 r=lambda p: cv2.resize(cv2.imread(p),(64,36),interpolation=cv2.INTER_AREA).astype(float)
 print(round(float(np.abs(r(sys.argv[1])-r(sys.argv[2])).mean()),1))" "$1" "$2"
 }
-# 預覽視窗（原生，屬於外殼自己）：印出屬於 pid $1、在螢幕上、一般層級（layer 0）、寬 >= 300 的視窗數。
-# 標題「瞬間移動 預覽」：有螢幕錄製權限時視窗標題讀得到，就一定要符合；沒有權限時系統不給別的程式的視窗標題（空的），只靠大小與層級判斷。
-preview_windows() { app_wins "$1" | awk '$2 == 0 && $3 == 1 && $7 >= 300 && (NF < 9 || index($0, "瞬間移動 預覽"))' | wc -l | tr -d ' '; }
+# 預覽視窗（原生，屬於外殼自己）：屬於 pid $1、在螢幕上、一般層級（layer 0）、寬 >= 300、標題「瞬間移動 預覽」（win_count 在 lib.sh）。
+preview_windows() { win_count "$1" 300 "瞬間移動 預覽"; }
 preview_win_up() { (( $(preview_windows "$1") > 0 )); }
 preview_win_gone() { (( $(preview_windows "$1") == 0 )); }
-# 引擎行程擁有的視窗總數（控制模式不開任何視窗，應該是 0）
-engine_window_count() { app_wins "$1" | wc -l | tr -d ' '; }
-# 預覽畫面在更新：狀態檔裡 EVENT preview_frame <seq>（每 15 幀記一次）至少兩筆、最後一筆的 seq 比第一筆大。
-# frame_base 之後新增的才算（每次開預覽 seq 會重來，所以用「這次新增」的行數）。
-frames_advanced() {
-  command grep '^EVENT preview_frame ' "$STATUS" | tail -n +$(( FRAME_BASE + 1 )) | awk '{a[++i]=$3} END{exit !(i >= 2 && a[i] > a[1])}'
-}
-off_events_above() { (( $(count_lines "^EVENT preview 0" "$STATUS") > $1 )); }   # 引擎確認 preview off 的累計次數超過 n
+# 預覽畫面更新（frames_advanced）與 preview off 次數（off_events_above）、引擎視窗數（engine_window_count）都在 lib.sh；
+# FRAME_BASE 之後新增的 preview_frame 才算（每次開預覽 seq 會重來，所以用「這次新增」的行數）。
 window_closes_above() { (( $(count_lines "^EVENT preview_window close" "$STATUS") > $1 )); }   # 外殼記錄的預覽視窗關閉累計次數超過 n
 # 用 AX 按預覽視窗的關閉鈕（等同使用者按左上角的紅色圓鈕）
 click_preview_close() {
@@ -256,7 +249,7 @@ case_m6() {
     poll 40 0.25 preview_win_up $sp || { fail "m6 顯示預覽（開）：外殼沒有「瞬間移動 預覽」視窗在螢幕上" "$(app_wins $sp | tr '\n' ';')"; return; }
   fi
   # 畫面在更新：seq 遞增（每 15 幀記一筆，約 1 秒一筆）
-  poll 60 0.25 frames_advanced || { fail "m6 顯示預覽（開）：畫面沒有更新（preview_frame seq 沒遞增）" "seq=$(command grep '^EVENT preview_frame ' "$STATUS" | tail -n +$(( FRAME_BASE + 1 )) | awk '{print $3}' | tr '\n' ' ')"; return; }
+  poll 60 0.25 frames_advanced $FRAME_BASE || { fail "m6 顯示預覽（開）：畫面沒有更新（preview_frame seq 沒遞增）" "seq=$(command grep '^EVENT preview_frame ' "$STATUS" | tail -n +$(( FRAME_BASE + 1 )) | awk '{print $3}' | tr '\n' ' ')"; return; }
   local seqs; seqs=$(command grep '^EVENT preview_frame ' "$STATUS" | tail -n +$(( FRAME_BASE + 1 )) | awk '{print $3}' | tr '\n' ' ')
   # 引擎一個視窗都沒有（不再有 OpenCV 視窗）
   [[ "$(engine_window_count $ep)" == 0 ]] || { fail "m6 顯示預覽（開）：引擎擁有視窗（預覽應該只在外殼）" "$(app_wins $ep | tr '\n' ';')"; return; }

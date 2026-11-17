@@ -40,6 +40,14 @@ enum Palette {
 /// 換了桌布對比就跟著變。要保證對比的文字一律用這兩個類別關掉。
 final class FlatLabel: NSTextField {
     override var allowsVibrancy: Bool { false }
+
+    /// 單行、不吃毛玻璃的標籤（字型與顏色一次設好）。
+    static func single(_ text: String, font: NSFont, color: NSColor) -> FlatLabel {
+        let l = FlatLabel(labelWithString: text)
+        l.font = font
+        l.textColor = color
+        return l
+    }
 }
 final class FlatStackView: NSStackView {
     override var allowsVibrancy: Bool { false }
@@ -54,6 +62,7 @@ enum MenubarGlyph: String, CaseIterable {
     static var resourceDirOverride: URL?
 
     private static var cache: [MenubarGlyph: NSImage] = [:]
+    private static var fallbackCache: [MenubarGlyph: NSImage] = [:]
 
     /// 讀 Contents/Resources/<名稱>.pdf（向量，18×18 pt）。找不到時回 nil，呼叫端退回 SF Symbol。
     var image: NSImage? {
@@ -64,6 +73,23 @@ enum MenubarGlyph: String, CaseIterable {
         img.size = NSSize(width: 18, height: 18)
         img.isTemplate = true
         Self.cache[self] = img
+        return img
+    }
+
+    /// 所有畫字形的地方都用這個：找不到 PDF（例如沒打包資源）時退回同語意的 SF Symbol，不會畫成空白。
+    var imageOrFallback: NSImage? {
+        if let img = image { return img }
+        if let c = Self.fallbackCache[self] { return c }
+        let name: String
+        switch self {
+        case .standby: name = "person"
+        case .live: name = "person.fill"
+        case .gone: name = "person.crop.circle.dashed"
+        case .error: name = "exclamationmark.triangle"
+        }
+        guard let img = NSImage(systemSymbolName: name, accessibilityDescription: nil) else { return nil }
+        img.isTemplate = true
+        Self.fallbackCache[self] = img
         return img
     }
 }
@@ -125,7 +151,7 @@ final class MangaTileView: NSView {
         NSBezierPath(ovalIn: NSRect(x: c.x - halo, y: c.y - halo, width: halo * 2, height: halo * 2)).fill()
         ctx.restoreGState()
 
-        if let img = glyph.image {
+        if let img = glyph.imageOrFallback {
             let g: CGFloat = 54
             img.draw(in: NSRect(x: c.x - g / 2, y: c.y - g / 2, width: g, height: g),
                      from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
@@ -159,4 +185,31 @@ func balancedWidth(for text: String, font: NSFont, maxWidth: CGFloat) -> CGFloat
         if Int((height(mid) / oneLine).rounded()) <= lines { hi = mid } else { lo = mid }
     }
     return min(maxWidth, ceil(hi) + 8)   // +6：留一點餘裕，避免 NSTextField 與 boundingRect 的換行位置差一點點就多出一行
+}
+
+extension NSTextField {
+    /// 會換行、不可選取的說明文字（HUD、選單說明行、引導共用）。wrappingLabelWithString 預設可選取：
+    /// 選單裡滑過會變 I 字游標、點了會反白，所以一律關掉。
+    static func wrappingLabel(_ text: String, font: NSFont, color: NSColor, width: CGFloat,
+                              alignment: NSTextAlignment = .natural, maxLines: Int = 0) -> NSTextField {
+        let l = FlatLabel(wrappingLabelWithString: text)
+        l.font = font
+        l.textColor = color
+        l.alignment = alignment
+        l.maximumNumberOfLines = maxLines
+        l.preferredMaxLayoutWidth = width
+        l.isSelectable = false
+        return l
+    }
+
+    /// 平衡斷行：把 preferredMaxLayoutWidth 縮到「不增加行數的最窄寬度」（最大 maxWidth），並量出文字在那個寬度下的大小。
+    /// width＝平衡後的寬度、size＝文字實際大小；各呼叫端自己決定怎麼取整與擺放。
+    @discardableResult
+    func fitBalanced(maxWidth: CGFloat) -> (width: CGFloat, size: NSSize) {
+        let f = font ?? .systemFont(ofSize: 14)
+        let bw = balancedWidth(for: stringValue, font: f, maxWidth: maxWidth)
+        preferredMaxLayoutWidth = bw
+        let size = cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: bw, height: .greatestFiniteMagnitude)) ?? NSSize(width: bw, height: 17)
+        return (bw, size)
+    }
 }

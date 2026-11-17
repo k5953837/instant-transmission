@@ -11,7 +11,6 @@ enum HUDLineStyle {
     case name        // 鏡頭名稱：單行、太長時中間省略
     case secondary   // 錯誤的原因說明（可換行、平衡斷行）
     case key         // 「熱鍵 動作」：第一個空白前是熱鍵（畫成鍵帽），後面是動作
-    case hint        // 次要說明（最小）
     case warning     // 需要使用者動作（尚未拍背景）：粗體
 }
 
@@ -146,8 +145,6 @@ final class HUDController {
             case .key:
                 if firstKey == nil { firstKey = rows.count }
                 rows.append(keyRow(line.text))
-            case .hint:
-                rows.append(label(line.text, font: .systemFont(ofSize: 12), color: Palette.hudSubtext, maxLines: 2))
             case .warning:
                 rows.append(label(line.text, font: .systemFont(ofSize: 13, weight: .semibold), color: Palette.hudText, maxLines: 2))
             }
@@ -193,8 +190,8 @@ final class HUDController {
 
     /// 固定寬度的文字：多行時用平衡斷行（寬度縮到剛好不增加行數），不會剩孤字。
     private static func label(_ text: String, font: NSFont, color: NSColor, maxLines: Int = 0, width: CGFloat = textWidth) -> NSTextField {
-        let w = maxLines == 1 ? width : balancedWidth(for: text, font: font, maxWidth: width)
-        let l = NSTextField.wrappingLabel(text, font: font, color: color, width: w, alignment: .left, maxLines: maxLines)
+        let l = NSTextField.wrappingLabel(text, font: font, color: color, width: width, alignment: .left, maxLines: maxLines)
+        let w = maxLines == 1 ? width : l.fitBalanced(maxWidth: width).width
         l.translatesAutoresizingMaskIntoConstraints = false
         l.widthAnchor.constraint(equalToConstant: w).isActive = true
         return l
@@ -219,10 +216,8 @@ final class HUDBodyView: NSView {
 final class KeycapView: NSView {
     private let label: NSTextField
     init(text: String) {
-        label = FlatLabel(labelWithString: text)
+        label = FlatLabel.single(text, font: .monospacedSystemFont(ofSize: 12, weight: .medium), color: Palette.hudText)
         super.init(frame: .zero)
-        label.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
-        label.textColor = Palette.hudText
         label.translatesAutoresizingMaskIntoConstraints = false
         addSubview(label)
         NSLayoutConstraint.activate([
@@ -246,22 +241,6 @@ final class KeycapView: NSView {
         layer?.cornerRadius = 5
     }
     override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
-}
-
-extension NSTextField {
-    /// 會換行、不可選取的說明文字（HUD 與選單說明行共用）。wrappingLabelWithString 預設可選取：
-    /// 選單裡滑過會變 I 字游標、點了會反白，所以一律關掉。
-    static func wrappingLabel(_ text: String, font: NSFont, color: NSColor, width: CGFloat,
-                              alignment: NSTextAlignment = .natural, maxLines: Int = 0) -> NSTextField {
-        let l = FlatLabel(wrappingLabelWithString: text)
-        l.font = font
-        l.textColor = color
-        l.alignment = alignment
-        l.maximumNumberOfLines = maxLines
-        l.preferredMaxLayoutWidth = width
-        l.isSelectable = false
-        return l
-    }
 }
 
 extension NSScreen {

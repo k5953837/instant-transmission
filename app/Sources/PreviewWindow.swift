@@ -18,15 +18,17 @@ import Synchronization
 enum PreviewStatus {
     /// 狀態碼 → (狀態字, 字形)。字形沿用選單列的語彙：輸出中＝live、消失＝gone、倒數／等待＝standby。
     static func describe(state: UInt32, countdown: UInt32) -> (text: String, glyph: MenubarGlyph) {
-        switch state {
-        case 0: return ("輸出中", .live)
-        case 1: return ("集氣中", .live)
-        case 2: return ("消失中", .gone)
-        case 3: return ("已消失", .gone)
-        case 4: return ("出現中", .live)
-        case 5: return (countdown > 0 ? "倒數 \(countdown)" : "拍攝背景中", .standby)
-        default: return ("輸出中", .live)
+        let s = EngineState(code: state) ?? .live   // 不認得的碼當輸出中
+        let text: String
+        switch s {
+        case .live: text = "輸出中"
+        case .charging: text = "集氣中"
+        case .vanishing: text = "消失中"
+        case .gone: text = "已消失"
+        case .returning: text = "出現中"
+        case .countdown: text = countdown > 0 ? "倒數 \(countdown)" : "拍攝背景中"
         }
+        return (text, s.glyph)
     }
     static let waiting = "等待畫面…"
 }
@@ -38,7 +40,6 @@ struct PreviewFrame {
     let state: UInt32
     let progress: Float
     let countdown: UInt32
-    let tsMs: UInt64
     let width: Int
     let height: Int
     let image: CGImage
@@ -106,12 +107,7 @@ final class PreviewReader {
             let state = slot.loadUnaligned(fromByteOffset: 0, as: UInt32.self)
             let progress = slot.loadUnaligned(fromByteOffset: 4, as: Float.self)
             let countdown = slot.loadUnaligned(fromByteOffset: 8, as: UInt32.self)
-            let ts = slot.loadUnaligned(fromByteOffset: 16, as: UInt64.self)
-            let byteCount = stride * height
-            var pixels = Data(count: byteCount)
-            pixels.withUnsafeMutableBytes { dst in
-                _ = memcpy(dst.baseAddress!, slot + 32, byteCount)
-            }
+            let pixels = Data(bytes: slot + 32, count: stride * height)   // 一次複製（不先配零再 memcpy）
             atomicMemoryFence(ordering: .acquiring)   // 讓上面的讀取不會被排到下面的重讀之後
             let s2 = loadSeq()
             if s2 != s1 { continue }                   // 寫入端可能已繞回來蓋掉這一槽：撕裂，丟掉重讀
@@ -123,7 +119,7 @@ final class PreviewReader {
                     provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
             else { return nil }
             lastSeq = s1
-            return PreviewFrame(seq: s1, state: state, progress: progress, countdown: countdown, tsMs: ts,
+            return PreviewFrame(seq: s1, state: state, progress: progress, countdown: countdown,
                                 width: width, height: height, image: image)
         }
         return nil
@@ -140,8 +136,9 @@ final class PreviewFeed {
     private(set) var latest: PreviewFrame?
     private var lastAdvance = Date()
     private var lastLoggedBucket: UInt64 = 0
-    /// 每個 seq 區段（15 幀）第一次接受時回報一次（測試鉤子用；第一幀也算）。
-    var onFrameLogged: ((UInt64) -> Void)?
+    /// 連續沒讀到新畫面的次數；超過 `statAfterStaleTicks` 才去問檔案還在不在（正常寫入時 15 fps 計時器偶爾也會撲空，不必每次都 stat）。
+    private var staleTicks = 0
+    private static let statAfterStaleTicks = 15
 
     var isAttached: Bool { reader != nil }
     /// 目前畫面的長寬比（取自事件的 w／h；尚未連上時 16:9）。
@@ -158,6 +155,7 @@ final class PreviewFeed {
         latest = nil
         lastLoggedBucket = 0
         lastAdvance = Date()
+        staleTicks = 0
         guard reader != nil else {
             NSLog("preview: 無法讀取預覽共享檔 %@", path)
             sinks.allObjects.forEach { $0.reset() }
@@ -183,58 +181,113 @@ final class PreviewFeed {
     func unregister(_ view: PreviewPanelView) { sinks.remove(view) }
 
     private func startTimer() {
-        let t = Timer(timeInterval: 1.0 / Self.fps, repeats: true) { [weak self] _ in self?.tick() }
+        let t = Timer(timeInterval: 1.0 / Self.fps, repeats: true) { [weak self] _ in self?.timerFired() }
+        t.tolerance = 0.02   // 讓系統能合併喚醒（計時間隔 67 ms，容許 20 ms）
         RunLoop.main.add(t, forMode: .common)   // 選單追蹤、視窗縮放（非 default 模式）時也要繼續更新
         timer = t
     }
     private func stopTimer() { timer?.invalidate(); timer = nil }
 
-    /// 讀一次（計時器每 1/15 秒呼叫；測試也能直接呼叫）。
+    /// 計時器的入口：沒有任何看得到的畫面（視窗被完全遮住、縮到 Dock、在別的桌面）時不讀幀，也不推進 lastSeq，
+    /// 一露出來的下一次就讀到最新一幀。測試鉤子啟用時照讀（狀態檔的 preview_frame 事件是從這裡來的；螢幕鎖定時視窗也算被遮住）。
+    private func timerFired() {
+        if TestHooks.logging || sinks.allObjects.contains(where: { $0.isOnScreen }) { tick() }
+    }
+
+    /// 讀一次（`timerFired` 與 `attach` 呼叫；測試也能直接呼叫）。
     func tick() {
         guard let r = reader else { return }
         if let f = r.readFrame() {
             latest = f
             lastAdvance = Date()
+            staleTicks = 0
             for v in sinks.allObjects { v.apply(f) }
             if f.seq / 15 >= lastLoggedBucket {
                 lastLoggedBucket = f.seq / 15 + 1
                 TestHooks.log("EVENT preview_frame \(f.seq)")
-                onFrameLogged?(f.seq)
             }
         } else {
             // 超過 2 秒沒新畫面（鏡頭沒畫面、檔案被引擎刪掉）：保留最後一張、狀態列改顯示「等待畫面…」
-            let stale = Date().timeIntervalSince(lastAdvance) > 2 || !r.fileStillThere
+            staleTicks += 1
+            let stale = Date().timeIntervalSince(lastAdvance) > 2 || (staleTicks >= Self.statAfterStaleTicks && !r.fileStillThere)
             for v in sinks.allObjects { v.setStale(stale) }
         }
     }
 }
 
-// MARK: - 畫面（只畫圖與倒數；沒有進度條）
+// MARK: - 畫面（圖交給圖層：GPU 縮放；倒數與「等待畫面…」在上面另一層）
 
+/// 預覽的畫面本身：圖層直接放 CGImage、`.resizeAspect` 等比例縮放（視窗被縮成別的比例時上下／左右留黑，不拉伸），
+/// 不再每幀用 CPU 重畫。倒數與「等待畫面…」疊在上面的 `PreviewOverlayView`，只有需要時才顯示。
 final class PreviewImageView: NSView {
-    var image: CGImage? { didSet { needsDisplay = true } }
-    var countdown: UInt32 = 0 { didSet { if countdown != oldValue { needsDisplay = true } } }
-    var showsCountdown = false { didSet { if showsCountdown != oldValue { needsDisplay = true } } }
-    var waiting = true { didSet { if waiting != oldValue { needsDisplay = true } } }
+    private let overlay = PreviewOverlayView()
+
+    var image: CGImage? {
+        didSet {
+            needsDisplay = true   // updateLayer 換圖
+            let size = image.map { CGSize(width: $0.width, height: $0.height) }
+            if size != overlay.imageSize { overlay.imageSize = size }
+            refreshOverlay()
+        }
+    }
+    var countdown: UInt32 = 0 { didSet { if countdown != oldValue { overlay.countdown = countdown } } }
+    var showsCountdown = false { didSet { if showsCountdown != oldValue { overlay.showsCountdown = showsCountdown; refreshOverlay() } } }
+    var waiting = true { didSet { if waiting != oldValue { refreshOverlay() } } }
 
     override var allowsVibrancy: Bool { false }
     override var isOpaque: Bool { true }
+    override var wantsUpdateLayer: Bool { true }   // 圖層內容由我們管（不讓 AppKit 用 draw 的結果蓋掉）
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.cgColor
+        layer?.contentsGravity = .resizeAspect
+        layer?.minificationFilter = .trilinear
+        addSubview(overlay)
+        refreshOverlay()   // 還沒有畫面時就是「等待畫面…」
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func updateLayer() { layer?.contents = image }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        overlay.frame = NSRect(origin: .zero, size: newSize)
+    }
+
+    /// 只有倒數中或等待畫面時才需要疊層（其餘時間隱藏，不參與繪製）。
+    private func refreshOverlay() {
+        let show = showsCountdown || waiting || image == nil
+        overlay.showsWaiting = waiting || image == nil
+        overlay.isHidden = !show
+    }
+}
+
+/// 畫面上的疊層：倒數時整張壓暗＋大數字＋「請離開畫面」，等待時中間一行「等待畫面…」。透明、不吃滑鼠事件。
+/// 倒數的壓暗範圍與畫面等比例放進去的範圍一致（`imageSize` 與圖層的 `.resizeAspect` 同一個算法）。
+final class PreviewOverlayView: NSView {
+    var imageSize: CGSize? { didSet { needsDisplay = true } }
+    var countdown: UInt32 = 0 { didSet { if showsCountdown { needsDisplay = true } } }
+    var showsCountdown = false { didSet { needsDisplay = true } }
+    var showsWaiting = false { didSet { if showsWaiting != oldValue { needsDisplay = true } } }
+
+    /// 畫過的文字（字型、描邊都固定，只跟字、字級有關）：同一個倒數數字不必每次重組。
+    private var strings: [String: NSAttributedString] = [:]
+
+    override var allowsVibrancy: Bool { false }
+    override var isOpaque: Bool { false }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        NSColor.black.setFill()
-        bounds.fill()
         var shown = bounds
-        if let img = image {
-            // 等比例放進去（視窗被縮放成別的比例時上下／左右留黑，不拉伸）
-            let scale = min(bounds.width / CGFloat(img.width), bounds.height / CGFloat(img.height))
-            let w = CGFloat(img.width) * scale, h = CGFloat(img.height) * scale
+        if let sz = imageSize, sz.width > 0, sz.height > 0 {
+            let scale = min(bounds.width / sz.width, bounds.height / sz.height)
+            let w = sz.width * scale, h = sz.height * scale
             shown = NSRect(x: bounds.midX - w / 2, y: bounds.midY - h / 2, width: w, height: h)
-            ctx.interpolationQuality = .high
-            ctx.draw(img, in: shown)   // 非翻轉座標，CGContext.draw 直立
         }
         if showsCountdown { drawCountdown(in: shown) }
-        if waiting || image == nil { drawCentered(PreviewStatus.waiting, size: max(13, bounds.height * 0.06), weight: .medium, in: bounds) }
+        if showsWaiting { drawCentered(PreviewStatus.waiting, size: max(13, bounds.height * 0.06), weight: .medium, in: bounds) }
     }
 
     /// 倒數：整張壓暗、中間一個大數字（白字黑邊，疊在任何畫面上都讀得到）、下面一句「請離開畫面」。
@@ -242,18 +295,10 @@ final class PreviewImageView: NSView {
         NSColor.black.withAlphaComponent(0.42).setFill()
         r.fill()
         let digitSize = r.height * 0.5
-        let text = countdown > 0 ? "\(countdown)" : "拍攝中"
         let isDigit = countdown > 0
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: isDigit ? digitSize : digitSize * 0.38, weight: .heavy),
-            .foregroundColor: NSColor.white,
-            .strokeColor: NSColor.black,
-            .strokeWidth: -5,
-        ]
-        let s = NSAttributedString(string: text, attributes: attrs)
+        let s = attributed(isDigit ? "\(countdown)" : "拍攝中", size: isDigit ? digitSize : digitSize * 0.38, weight: .heavy, stroked: true)
         let size = s.size()
-        let origin = NSPoint(x: r.midX - size.width / 2, y: r.midY - size.height / 2 + (isDigit ? r.height * 0.06 : 0))
-        s.draw(at: origin)
+        s.draw(at: NSPoint(x: r.midX - size.width / 2, y: r.midY - size.height / 2 + (isDigit ? r.height * 0.06 : 0)))
         if isDigit {
             drawCentered("請離開畫面", size: max(13, r.height * 0.075), weight: .bold,
                          in: NSRect(x: r.minX, y: r.minY + r.height * 0.07, width: r.width, height: r.height * 0.12))
@@ -261,13 +306,20 @@ final class PreviewImageView: NSView {
     }
 
     private func drawCentered(_ text: String, size: CGFloat, weight: NSFont.Weight, in r: NSRect) {
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: size, weight: weight),
-            .foregroundColor: NSColor.white,
-        ]
-        let s = NSAttributedString(string: text, attributes: attrs)
+        let s = attributed(text, size: size, weight: weight, stroked: false)
         let sz = s.size()
         s.draw(at: NSPoint(x: r.midX - sz.width / 2, y: r.midY - sz.height / 2))
+    }
+
+    private func attributed(_ text: String, size: CGFloat, weight: NSFont.Weight, stroked: Bool) -> NSAttributedString {
+        let key = "\(text)|\(size)|\(weight.rawValue)|\(stroked)"
+        if let s = strings[key] { return s }
+        if strings.count > 16 { strings.removeAll() }   // 視窗被拖著縮放時字級一直變：別無限長
+        var attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: size, weight: weight), .foregroundColor: NSColor.white]
+        if stroked { attrs[.strokeColor] = NSColor.black; attrs[.strokeWidth] = -5 }
+        let s = NSAttributedString(string: text, attributes: attrs)
+        strings[key] = s
+        return s
     }
 }
 
@@ -305,9 +357,11 @@ final class ChargeBarView: NSView {
 final class PreviewStatusStrip: NSView {
     static let height: CGFloat = 40
     private let glyph = NSImageView()
-    private let label = FlatLabel(labelWithString: PreviewStatus.waiting)
-    private let chargeLabel = FlatLabel(labelWithString: "集氣")
+    private let label = FlatLabel.single(PreviewStatus.waiting, font: .systemFont(ofSize: 13, weight: .semibold), color: Palette.hudText)
+    private let chargeLabel = FlatLabel.single("集氣", font: .systemFont(ofSize: 12), color: Palette.hudSubtext)
     let bar = ChargeBarView()
+    private var shownText: String?
+    private var shownGlyph: MenubarGlyph?
     /// 左右內縮：視窗版 14；引導版畫面本身已內縮，狀態列貼齊畫面邊。
     var sideMargin: CGFloat = 14 { didSet { needsLayout = true } }
 
@@ -318,23 +372,26 @@ final class PreviewStatusStrip: NSView {
         super.init(frame: frame)
         glyph.imageScaling = .scaleProportionallyUpOrDown
         glyph.contentTintColor = Palette.hudText
-        label.font = .systemFont(ofSize: 13, weight: .semibold)
-        label.textColor = Palette.hudText
         label.lineBreakMode = .byClipping
-        chargeLabel.font = .systemFont(ofSize: 12)
-        chargeLabel.textColor = Palette.hudSubtext
         for v in [glyph, label, chargeLabel, bar] as [NSView] { addSubview(v) }
         set(text: PreviewStatus.waiting, glyph: .standby, progress: 0)
         setAccessibilityRole(.group)
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    /// 狀態列每一幀都會被呼叫：文字與字形都沒變就什麼都不做（尤其不重排版；排版只跟文字寬度有關）。
     func set(text: String, glyph g: MenubarGlyph, progress: CGFloat) {
-        label.stringValue = text
-        glyph.image = g.image
+        if text != shownText {
+            shownText = text
+            label.stringValue = text
+            setAccessibilityLabel("狀態：\(text)")
+            needsLayout = true
+        }
+        if g != shownGlyph {
+            shownGlyph = g
+            glyph.image = g.imageOrFallback
+        }
         bar.progress = progress
-        setAccessibilityLabel("狀態：\(text)")
-        needsLayout = true
     }
 
     override func layout() {
@@ -390,17 +447,25 @@ final class PreviewPanelView: NSView {
 
     override var allowsVibrancy: Bool { false }
 
-    /// 畫面區（不含狀態列、不含留白）的 frame。
-    var imageRect: NSRect {
-        let stage = NSRect(x: 0, y: PreviewStatusStrip.height, width: bounds.width, height: max(0, bounds.height - PreviewStatusStrip.height))
-        return stage.insetBy(dx: inset, dy: inset)
+    /// 畫面真的看得到：在視窗裡、沒縮到 Dock、視窗沒有被完全遮住（不在任何視窗裡視為看得到，例如離屏渲染）。
+    var isOnScreen: Bool {
+        guard let w = window else { return true }
+        return !w.isMiniaturized && w.occlusionState.contains(.visible)
     }
+
+    /// 狀態列上面的整個舞台（畫面加四周留白）。
+    private var stage: NSRect {
+        NSRect(x: 0, y: PreviewStatusStrip.height, width: bounds.width, height: max(0, bounds.height - PreviewStatusStrip.height))
+    }
+
+    /// 畫面區（不含狀態列、不含留白）的 frame。
+    var imageRect: NSRect { stage.insetBy(dx: inset, dy: inset) }
 
     override func layout() {
         super.layout()
         strip.sideMargin = inset > 0 ? 2 : 14
         strip.frame = NSRect(x: inset, y: 0, width: max(0, bounds.width - 2 * inset), height: PreviewStatusStrip.height)
-        let stage = NSRect(x: 0, y: PreviewStatusStrip.height, width: bounds.width, height: max(0, bounds.height - PreviewStatusStrip.height))
+        let stage = self.stage
         backdrop.frame = stage
         imageView.frame = imageRect
         backdrop.imageRect = imageView.frame.offsetBy(dx: -stage.minX, dy: -stage.minY)
@@ -409,10 +474,11 @@ final class PreviewPanelView: NSView {
     func apply(_ f: PreviewFrame) {
         imageView.image = f.image
         imageView.waiting = false
-        imageView.showsCountdown = f.state == 5
+        let s = EngineState(code: f.state)
+        imageView.showsCountdown = s == .countdown
         imageView.countdown = f.countdown
         let d = PreviewStatus.describe(state: f.state, countdown: f.countdown)
-        strip.set(text: d.text, glyph: d.glyph, progress: f.state == 1 ? CGFloat(f.progress) : 0)
+        strip.set(text: d.text, glyph: d.glyph, progress: s == .charging ? CGFloat(f.progress) : 0)
     }
 
     /// 還沒連上共享檔、或連線中斷：畫面保留最後一張（沒有就黑底），狀態列顯示等待。
@@ -494,9 +560,14 @@ final class PreviewWindowController: NSObject, NSWindowDelegate {
     /// 程式端收起（不是使用者按的）。
     func hide() {
         guard isOpen else { return }
+        markClosed()
+        window?.orderOut(nil)
+    }
+
+    /// 關閉的共同收尾（程式端 hide 與使用者按關閉鈕都走這裡）：記成已關、取消登記、寫測試記錄。
+    private func markClosed() {
         isOpen = false
         if let p = panel { feed.unregister(p) }
-        window?.orderOut(nil)
         TestHooks.log("EVENT preview_window close")
     }
 
@@ -504,16 +575,14 @@ final class PreviewWindowController: NSObject, NSWindowDelegate {
     func performUserClose() { window?.performClose(nil) }
 
     private func makeWindow() -> NSWindow {
-        let aspect = feed.aspect
-        let contentW: CGFloat = 640
         let p = PreviewPanelView()
-        let size = NSSize(width: contentW, height: (contentW / aspect).rounded() + PreviewStatusStrip.height)
+        let size = contentSize(forWidth: 640)
         p.frame = NSRect(origin: .zero, size: size)
         let w = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                          styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         w.title = Self.title
         w.contentView = p
-        w.contentMinSize = NSSize(width: 320, height: (320 / aspect).rounded() + PreviewStatusStrip.height)
+        w.contentMinSize = contentSize(forWidth: 320)
         w.isReleasedWhenClosed = false
         w.hidesOnDeactivate = false
         w.delegate = self
@@ -523,11 +592,15 @@ final class PreviewWindowController: NSObject, NSWindowDelegate {
         return w
     }
 
+    /// 內容區寬度 → 內容區大小：畫面區依目前畫面比例、再加上固定高度的狀態列。
+    private func contentSize(forWidth width: CGFloat) -> NSSize {
+        NSSize(width: width, height: (width / feed.aspect).rounded() + PreviewStatusStrip.height)
+    }
+
     /// 重新連上共享檔時畫面尺寸可能變（輸出比例不同）：視窗內容區跟著調成新比例。
     private func applyAspect(to w: NSWindow) {
-        let aspect = feed.aspect
         let cur = w.contentRect(forFrameRect: w.frame).size
-        let want = NSSize(width: cur.width, height: (cur.width / aspect).rounded() + PreviewStatusStrip.height)
+        let want = contentSize(forWidth: cur.width)
         if abs(want.height - cur.height) > 1 { w.setContentSize(want) }
     }
 
@@ -536,9 +609,7 @@ final class PreviewWindowController: NSObject, NSWindowDelegate {
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         // 使用者按了關閉鈕（performClose 也走這裡）：先收掉登記，再通知外殼。視窗本身由 AppKit 在回傳 true 後關掉。
         if isOpen {
-            isOpen = false
-            if let p = panel { feed.unregister(p) }
-            TestHooks.log("EVENT preview_window close")
+            markClosed()
             onUserClose?()
         }
         return true
@@ -546,9 +617,7 @@ final class PreviewWindowController: NSObject, NSWindowDelegate {
 
     /// 縮放時固定「畫面區」的長寬比（含狀態列的固定高度，所以不能直接用 contentAspectRatio）。
     func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
-        let aspect = feed.aspect
         let content = sender.contentRect(forFrameRect: NSRect(origin: .zero, size: frameSize)).size
-        let h = (content.width / aspect).rounded() + PreviewStatusStrip.height
-        return sender.frameRect(forContentRect: NSRect(origin: .zero, size: NSSize(width: content.width, height: h))).size
+        return sender.frameRect(forContentRect: NSRect(origin: .zero, size: contentSize(forWidth: content.width))).size
     }
 }

@@ -14,6 +14,7 @@
   MOCK_RUN_FAIL=vcam_failed                  ready 之後（約 0.6 秒）才送該 error（msg 同引擎真實的「虛擬鏡頭子程序意外結束」）+ bye，結束代碼 3
   MOCK_EMIT_ERROR=<code>                      ready 後主動送一個 error 事件（例如 bad_command，不會結束）
   MOCK_PREVIEW_FAIL=1                        preview on 時假裝預覽檔建不起來：回 error preview_failed + preview on=false
+  MOCK_BG_FAIL=1                             重拍背景倒數結束後假裝背景圖寫不進 data-dir：不寫檔、回 error bg_save_failed（沒有 bg_saved）
 
 preview on 時會照 docs/PROTOCOL.md「預覽共享檔」把合成畫面（漸層＋會移動的白色直條，640x360 BGRA）以約 15 fps 寫進
 <data-dir>/preview.bin，狀態碼跟著假狀態走（倒數時是 5 並帶 countdown n），讓外殼不接真引擎也能開發預覽視窗。
@@ -243,6 +244,10 @@ class Mock:
             emit("countdown", n=n)
             time.sleep(STEP)
         self.count_n = 0
+        if os.environ.get("MOCK_BG_FAIL"):
+            self.counting = False
+            emit("error", code="bg_save_failed", msg="背景圖寫不進資料夾")
+            return
         os.makedirs(self.data_dir, exist_ok=True)
         with open(self.bg_path, "wb") as f:
             f.write(b"MOCK-BACKGROUND")

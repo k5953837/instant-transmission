@@ -63,17 +63,19 @@ protocol OnboardingHost: AnyObject {
     var obRunning: Bool { get }
     /// 重拍背景倒數中的 n（5…1，0＝擷取中）；沒在倒數是 nil。
     var obCountdown: Int? { get }
-    /// 目前「已消失」或「消失中」。
-    var obIsGone: Bool { get }
+    /// 引擎目前的畫面狀態（第 3 步靠它判斷「出現了」「消失了」）。
+    var obEngineState: EngineState { get }
     var obHasBackground: Bool { get }
+    /// 背景存檔失敗的提示還在（下一次倒數或拍成功才清）。
+    var obBgSaveFailed: Bool { get }
     /// 出了狀況時的一句話（例如引擎錯誤）；沒事是 nil。
     var obProblem: String? { get }
     /// 待命／錯誤時啟動引擎（已在跑就什麼都不做）。
     func obEnsureEngine()
     func obRequestRebg()
     func obToggleVanish()
-    /// 引導需不需要預覽共享檔（第 2、3 步需要；與「顯示預覽」勾選取聯集）。
-    func obWantsPreview(_ on: Bool)
+    /// 引導的預覽需求可能變了（換步驟、關閉）：外殼重新對齊預覽（需求本身由引導的 `wantsPreview` 提供）。
+    func obDemandChanged()
     /// 引導視窗關掉了（完成、跳過、關閉鈕都算）。
     func obDidClose()
 }
@@ -88,6 +90,8 @@ struct OnboardingModel {
     var hasBackground = false
     var succeeded = false
     var problem: String?
+    /// 第 2 步：背景沒存成功（引擎回 bg_save_failed）；主要按鈕仍可按，重按就是重試。
+    var bgSaveFailed = false
 }
 
 enum OnboardingCopy {
@@ -101,6 +105,7 @@ enum OnboardingCopy {
     static let instruction = "兩指併攏放在眉心，停一下"
     static let success = "成功！在 Google Meet 的鏡頭選 OBS Virtual Camera 就能用"
     static let skip = "跳過教學"
+    static let bgSaveFailed = "背景沒存成功：確認磁碟空間後再按「開始倒數」"
 }
 
 // MARK: - 內容 view（固定大小、依 model 更新；不含視窗）
@@ -145,9 +150,7 @@ final class OnboardingContentView: NSView {
         subviews.forEach { $0.removeFromSuperview() }
         let pad = Self.pad, w = Self.innerWidth
 
-        let stepLabel = FlatLabel(labelWithString: "第 \(step) 步，共 3 步")
-        stepLabel.font = .systemFont(ofSize: 12)
-        stepLabel.textColor = Palette.hudSubtext
+        let stepLabel = FlatLabel.single("第 \(step) 步，共 3 步", font: .systemFont(ofSize: 12), color: Palette.hudSubtext)
         stepLabel.sizeToFit()
         stepLabel.frame.origin = NSPoint(x: pad, y: 26)
         addSubview(stepLabel)
@@ -156,9 +159,7 @@ final class OnboardingContentView: NSView {
                             width: dots.frame.width, height: dots.frame.height)
         addSubview(dots)
 
-        let title = FlatLabel(labelWithString: OnboardingCopy.titles[step] ?? "")
-        title.font = .systemFont(ofSize: 24, weight: .semibold)
-        title.textColor = Palette.hudText
+        let title = FlatLabel.single(OnboardingCopy.titles[step] ?? "", font: .systemFont(ofSize: 24, weight: .semibold), color: Palette.hudText)
         title.sizeToFit()
         title.frame.origin = NSPoint(x: pad, y: 50)
         addSubview(title)
@@ -173,15 +174,14 @@ final class OnboardingContentView: NSView {
         if step == 1 {
             // 第 1 步：沒有預覽可看，中間放一個大字形（選單列同一組）＋目前權限狀態
             let g = NSImageView(frame: NSRect(x: stage.midX - 48, y: stage.minY + 70, width: 96, height: 96))
-            g.image = MenubarGlyph.standby.image
+            g.image = MenubarGlyph.standby.imageOrFallback
             g.imageScaling = .scaleProportionallyUpOrDown
             g.contentTintColor = Palette.hudText
             g.setAccessibilityElement(false)
             addSubview(g)
             let s = NSTextField.wrappingLabel("", font: .systemFont(ofSize: 15, weight: .semibold), color: Palette.hudText,
                                               width: 400, alignment: .center)
-            s.frame = NSRect(x: stage.minX, y: stage.minY + 184, width: w, height: 22)
-            stageStatus = s
+            stageStatus = s   // 位置與大小由 update 的 place 決定
             addSubview(s)
         } else {
             panel.frame = stage
@@ -189,8 +189,7 @@ final class OnboardingContentView: NSView {
             panel.needsLayout = true
         }
 
-        feedback = NSTextField.wrappingLabel("", font: .systemFont(ofSize: 14), color: Palette.hudText, width: w)
-        feedback.frame = NSRect(x: pad, y: 484, width: w, height: 40)
+        feedback = NSTextField.wrappingLabel("", font: .systemFont(ofSize: 14), color: Palette.hudText, width: w)   // 位置與大小由 update 的 place 決定
         addSubview(feedback)
 
         // 按鈕列：左「跳過教學」（純文字）、右（次要）＋主要
@@ -216,13 +215,16 @@ final class OnboardingContentView: NSView {
 
     /// 換行文字：寬度縮到「不增加行數的最窄」（平衡斷行，沒有孤字），高度依內容。
     private func place(_ l: NSTextField, maxWidth: CGFloat, x: CGFloat, y: CGFloat, centeredIn width: CGFloat? = nil) {
-        let font = l.font ?? .systemFont(ofSize: 14)
-        let bw = balancedWidth(for: l.stringValue, font: font, maxWidth: maxWidth)
-        l.preferredMaxLayoutWidth = bw
-        let size = l.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: bw, height: .greatestFiniteMagnitude)) ?? NSSize(width: bw, height: 17)
-        let fw = ceil(min(size.width, bw))
+        let fit = l.fitBalanced(maxWidth: maxWidth)
+        let fw = ceil(min(fit.size.width, fit.width))
         let originX = width.map { x + ($0 - fw) / 2 } ?? x
-        l.frame = NSRect(x: originX, y: y, width: max(fw, 1), height: ceil(size.height))
+        l.frame = NSRect(x: originX, y: y, width: max(fw, 1), height: ceil(fit.size.height))
+    }
+
+    /// 依標題縮放按鈕（最小 96pt），回傳寬度；位置由呼叫端排。
+    private func fit(_ b: NSButton) -> CGFloat {
+        b.sizeToFit()
+        return max(96, b.frame.width + 20)
     }
 
     // MARK: 動態內容（文字、按鈕狀態）
@@ -260,6 +262,10 @@ final class OnboardingContentView: NSView {
                 primaryTitle = "倒數中…"; primaryEnabled = false
             } else if !m.engineReady {
                 feedbackText = "鏡頭準備中…"; primaryTitle = "開始倒數"; primaryEnabled = false
+            } else if m.bgSaveFailed {
+                feedbackText = OnboardingCopy.bgSaveFailed
+                primaryTitle = "開始倒數"
+                showSecondary = m.hasBackground   // 以前拍過的背景還在就仍可沿用
             } else {
                 feedbackText = m.hasBackground ? "已經有背景了。想重拍就按「開始倒數」，不想就沿用。" : "按下「開始倒數」，然後離開畫面。"
                 primaryTitle = "開始倒數"
@@ -289,12 +295,10 @@ final class OnboardingContentView: NSView {
 
         primary.title = primaryTitle
         primary.isEnabled = primaryEnabled
-        primary.sizeToFit()
-        let pw = max(96, primary.frame.width + 20)
+        let pw = fit(primary)
         primary.frame = NSRect(x: pad + w - pw, y: 536, width: pw, height: 32)
         secondary.isHidden = !showSecondary
-        secondary.sizeToFit()
-        let sw = max(96, secondary.frame.width + 20)
+        let sw = fit(secondary)
         secondary.frame = NSRect(x: primary.frame.minX - 10 - sw, y: 536, width: sw, height: 32)
     }
 
@@ -340,9 +344,10 @@ final class OnboardingController: NSObject, NSWindowDelegate {
     private(set) var model = OnboardingModel()
     private(set) var isVisible = false
     private var authTimer: Timer?
-    /// 第 3 步：使用者已經是「出現」狀態，之後的 gone 才算他自己做出來的消失。進第 3 步時若還在消失／消失中就先不算，
-    /// 等看到非消失的 state 才開始算（消失中送 toggle 會被引擎忽略，接著到的 gone 不能當成功）。
-    private var successArmed = false
+    /// 第 3 步：使用者已經是「出現」狀態，之後的 gone 才算他自己做出來的消失（見 reconcileVanish）。
+    private var armed = false
+    /// 引導需要預覽共享檔（第 2、3 步；與「顯示預覽」勾選取聯集，由外殼合併）。
+    var wantsPreview: Bool { isVisible && model.step >= 2 }
 
     init(host: OnboardingHost, feed: PreviewFeed) {
         self.host = host
@@ -391,6 +396,7 @@ final class OnboardingController: NSObject, NSWindowDelegate {
     private func go(to step: Int) {
         model.step = step
         model.succeeded = false
+        armed = false
         TestHooks.log("EVENT onboarding step \(step)")
         authTimer?.invalidate(); authTimer = nil
         if step == 1 {
@@ -399,15 +405,32 @@ final class OnboardingController: NSObject, NSWindowDelegate {
             RunLoop.main.add(t, forMode: .common)
             authTimer = t
         } else {
-            host?.obWantsPreview(true)
             // 相機沒授權時引擎起不來，所以只有已授權（才會走到第 2 步）才啟動
+            host?.obDemandChanged()
             host?.obEnsureEngine()
-            successArmed = host?.obIsGone != true
-            if step == 3, !successArmed { host?.obToggleVanish() }   // 還在消失狀態：先請它出現，這樣才看得到「消失」
         }
         pullHostState()
         content.apply(model)
         if step == 1 { panel.burst = false }
+        reconcileVanish()
+    }
+
+    /// 第 3 步的成功判斷（只在進第 3 步與每個 state 事件時評估）。還沒 armed 時：
+    /// 現在是 gone → 請它出現（toggle，這樣才看得到「消失」）；不是 gone 也不是消失中 → armed。
+    /// 消失中不送 toggle（引擎會忽略），等到 gone 再送。armed 之後 state 變成 gone ＝ 使用者自己做出來的消失 ＝ 成功。
+    private func reconcileVanish() {
+        guard model.step == 3, !model.succeeded, let h = host else { return }
+        let s = h.obEngineState
+        if armed {
+            if s == .gone {
+                model.succeeded = true
+                TestHooks.log("EVENT onboarding success")
+            }
+        } else if s == .gone {
+            h.obToggleVanish()
+        } else if s != .vanishing {
+            armed = true
+        }
     }
 
     private func pullHostState() {
@@ -416,6 +439,9 @@ final class OnboardingController: NSObject, NSWindowDelegate {
         model.countdown = h.obCountdown
         model.hasBackground = h.obHasBackground
         model.problem = h.obProblem
+        let failed = h.obBgSaveFailed
+        if failed && !model.bgSaveFailed && model.step == 2 { TestHooks.log("EVENT onboarding bg_save_failed") }
+        model.bgSaveFailed = failed
     }
 
     private func checkCamera() {
@@ -450,7 +476,6 @@ final class OnboardingController: NSObject, NSWindowDelegate {
     }
 
     private func finish() {
-        Settings.onboardingDone = true
         TestHooks.log("EVENT onboarding done")
         window?.close()
     }
@@ -463,20 +488,10 @@ final class OnboardingController: NSObject, NSWindowDelegate {
         case "bg_saved":
             if model.step == 2 { go(to: 3); return }
         case "state":
-            if model.step == 3, !model.succeeded, let s = ev["state"] as? String {
-                if s == "gone" && successArmed {
-                    model.succeeded = true
-                    TestHooks.log("EVENT onboarding success")
-                } else if s == "gone" {
-                    host?.obToggleVanish()   // 進第 3 步時還在消失中、當時的 toggle 被忽略：現在到 gone 了，再請它出現一次
-                } else if s != "vanishing" {
-                    successArmed = true
-                }
-            }
+            reconcileVanish()
         default: break
         }
-        pullHostState()
-        content.apply(model)
+        hostChanged()
     }
 
     /// 外殼的階段、倒數、錯誤等有變時呼叫（只更新文字與按鈕）。
@@ -494,7 +509,7 @@ final class OnboardingController: NSObject, NSWindowDelegate {
         authTimer?.invalidate(); authTimer = nil
         feed.unregister(panel)
         panel.burst = false
-        host?.obWantsPreview(false)
+        host?.obDemandChanged()
         TestHooks.log("EVENT onboarding close")
         host?.obDidClose()
     }
