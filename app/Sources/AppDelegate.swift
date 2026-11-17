@@ -909,9 +909,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             hintLine.isHidden = false
             hintLine.isEnabled = hintAction
             hintLine.action = hintAction ? #selector(rebgAction) : nil
-            if hintAction { hintLine.title = hint } else { setNote(hintLine, detailView, hint) }
+            if hintAction {
+                hintLine.title = hint
+                hintLine.attributedTitle = Self.warningTitle(hint)
+            } else {
+                // view 模式先清掉舊的橘色字串、再設 title：清 attributedTitle 不能排在 title 之後，免得把輔助使用要讀的 title 一起清掉
+                hintLine.attributedTitle = nil
+                setNote(hintLine, detailView, hint)
+            }
             hintLine.view = hintAction ? nil : detailView
-            hintLine.attributedTitle = hintAction ? Self.warningTitle(hint) : nil  // view 模式要清掉舊的橘色字串，免得輔助使用讀到舊文字
             hintLine.image = hintAction ? Self.warningIcon : nil
         } else {
             hintLine.isHidden = true
