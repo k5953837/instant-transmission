@@ -74,6 +74,8 @@ protocol OnboardingHost: AnyObject {
     func obToggleVanish()
     /// 引導需不需要預覽共享檔（第 2、3 步需要；與「顯示預覽」勾選取聯集）。
     func obWantsPreview(_ on: Bool)
+    /// 引導視窗關掉了（完成、跳過、關閉鈕都算）。
+    func obDidClose()
 }
 
 // MARK: - 畫面狀態（離屏渲染測試也直接餵它）
@@ -338,6 +340,9 @@ final class OnboardingController: NSObject, NSWindowDelegate {
     private(set) var model = OnboardingModel()
     private(set) var isVisible = false
     private var authTimer: Timer?
+    /// 第 3 步：使用者已經是「出現」狀態，之後的 gone 才算他自己做出來的消失。進第 3 步時若還在消失／消失中就先不算，
+    /// 等看到非消失的 state 才開始算（消失中送 toggle 會被引擎忽略，接著到的 gone 不能當成功）。
+    private var successArmed = false
 
     init(host: OnboardingHost, feed: PreviewFeed) {
         self.host = host
@@ -397,7 +402,8 @@ final class OnboardingController: NSObject, NSWindowDelegate {
             host?.obWantsPreview(true)
             // 相機沒授權時引擎起不來，所以只有已授權（才會走到第 2 步）才啟動
             host?.obEnsureEngine()
-            if step == 3, host?.obIsGone == true { host?.obToggleVanish() }   // 還在消失狀態：先請它出現，這樣才看得到「消失」
+            successArmed = host?.obIsGone != true
+            if step == 3, !successArmed { host?.obToggleVanish() }   // 還在消失狀態：先請它出現，這樣才看得到「消失」
         }
         pullHostState()
         content.apply(model)
@@ -457,9 +463,15 @@ final class OnboardingController: NSObject, NSWindowDelegate {
         case "bg_saved":
             if model.step == 2 { go(to: 3); return }
         case "state":
-            if model.step == 3, !model.succeeded, (ev["state"] as? String) == "gone" {
-                model.succeeded = true
-                TestHooks.log("EVENT onboarding success")
+            if model.step == 3, !model.succeeded, let s = ev["state"] as? String {
+                if s == "gone" && successArmed {
+                    model.succeeded = true
+                    TestHooks.log("EVENT onboarding success")
+                } else if s == "gone" {
+                    host?.obToggleVanish()   // 進第 3 步時還在消失中、當時的 toggle 被忽略：現在到 gone 了，再請它出現一次
+                } else if s != "vanishing" {
+                    successArmed = true
+                }
             }
         default: break
         }
@@ -484,5 +496,6 @@ final class OnboardingController: NSObject, NSWindowDelegate {
         panel.burst = false
         host?.obWantsPreview(false)
         TestHooks.log("EVENT onboarding close")
+        host?.obDidClose()
     }
 }

@@ -334,6 +334,7 @@ enum RenderUI {
         func obRequestRebg() {}
         func obToggleVanish() {}
         func obWantsPreview(_ on: Bool) {}
+        func obDidClose() {}
     }
 
     static func renderOnboarding(_ out: URL, _ report: inout [String]) {

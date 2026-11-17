@@ -275,6 +275,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 已經對引擎要求的預覽狀態（on／off）；需求 = 「顯示預覽」勾選 ∪ 引導第 2、3 步，見 syncPreview。
     private var previewRequested = false
     private var onboardingWantsPreview = false
+    /// 第一次啟動時為了等引導第 1 步授權而延後啟動引擎：引導關掉（含跳過）時補啟動；重新開啟 App 時不繞過這個等待。任何一次啟動都會清掉它。
+    private var startDeferredForOnboarding = false
 
     // 引擎與狀態
     private(set) var phase: Phase = .standby
@@ -319,7 +321,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !CommandLine.arguments.dropFirst().contains("--login") {
             let onboard = shouldAutoOnboard()
             // 第一次使用且相機還沒授權：引擎等引導第 1 步授權後才啟動（不然引擎會自己跳系統詢問、或 no_camera 錯誤蓋在引導上）
-            if !(onboard && CameraAuth.status != .authorized) { requestStart() }
+            if onboard && CameraAuth.status != .authorized { startDeferredForOnboarding = true } else { requestStart() }
             if onboard { showOnboarding() }
         }
     }
@@ -340,8 +342,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        // 手動打開 App ＝ 開始輸出（待命與錯誤才會動作，其他階段 requestStart 自己忽略）
-        requestStart()
+        // 手動打開 App ＝ 開始輸出（待命與錯誤才會動作，其他階段 requestStart 自己忽略）；
+        // 引導第 1 步還在等相機授權時不啟動（引擎會自己跳系統詢問、或 no_camera 蓋在引導上），引導關掉時才補
+        if !startDeferredForOnboarding { requestStart() }
         if onboarding?.isVisible == true { showOnboarding() }   // 引導還開著：移到最前面
         return false
     }
@@ -459,6 +462,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         attemptCounter += 1
         let attempt = attemptCounter
         guard transition(to: .starting(attempt: attempt)) else { return }
+        startDeferredForOnboarding = false
         DispatchQueue.global().async {
             Self.quitOBSIfRunning()
             DispatchQueue.main.async { self.launchEngine(attempt: attempt) }
@@ -1131,5 +1135,10 @@ extension AppDelegate: OnboardingHost {
     func obWantsPreview(_ on: Bool) {
         onboardingWantsPreview = on
         syncPreview()
+    }
+    /// 引導關掉（完成、跳過、按關閉鈕）：第一次啟動時延後的引擎在這裡補啟動（手動打開 App＝開始輸出）。
+    /// 從選單打開的引導不會設延後旗標，所以使用者自己停止的待命不會被它重新啟動。
+    func obDidClose() {
+        if startDeferredForOnboarding { requestStart() }
     }
 }

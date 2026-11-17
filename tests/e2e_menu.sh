@@ -99,6 +99,7 @@ frames_advanced() {
   command grep '^EVENT preview_frame ' "$STATUS" | tail -n +$(( FRAME_BASE + 1 )) | awk '{a[++i]=$3} END{exit !(i >= 2 && a[i] > a[1])}'
 }
 off_events_above() { (( $(count_lines "^EVENT preview 0" "$STATUS") > $1 )); }   # 引擎確認 preview off 的累計次數超過 n
+window_closes_above() { (( $(count_lines "^EVENT preview_window close" "$STATUS") > $1 )); }   # 外殼記錄的預覽視窗關閉累計次數超過 n
 # 用 AX 按預覽視窗的關閉鈕（等同使用者按左上角的紅色圓鈕）
 click_preview_close() {
   osascript -e 'tell application "System Events" to tell process "瞬間移動" to click (first button of window "瞬間移動 預覽" whose subrole is "AXCloseButton")' >"$TMP/close.out" 2>&1
@@ -290,13 +291,14 @@ case_m6() {
 # 使用者按預覽視窗的關閉鈕（AX 點 AXCloseButton）：視窗關、「顯示預覽」自動取消勾選、引擎收到 preview off
 case_m6b() {
   screen_locked && { skip "m6b 用視窗關閉鈕關預覽" "（螢幕鎖定：AX 找不到視窗）"; return; }
-  local sp ep ok=0 offs0
+  local sp ep ok=0 offs0 closes0
   sp=$(app_pids | head -1); ep=$(engine_pid)
   offs0=$(count_lines "^EVENT preview 0" "$STATUS")
+  closes0=$(count_lines "^EVENT preview_window close" "$STATUS")   # m6 已經記過一次 close：只算這次新增的，不然一開始就成立
   menu_click 顯示預覽 || { fail "m6b 預覽關閉鈕：點不到「顯示預覽」（開）" "$(cat "$TMP/menu.err")"; return; }
   poll 40 0.25 preview_win_up $sp || { fail "m6b 預覽關閉鈕：視窗沒出現" "$(app_wins $sp | tr '\n' ';')"; return; }
   click_preview_close || { fail "m6b 預覽關閉鈕：AX 按不到視窗的關閉鈕" "$(cat "$TMP/close.out")"; return; }
-  waitlog "^EVENT preview_window close" "$STATUS" 40 \
+  poll 40 0.25 window_closes_above $closes0 \
     && poll 40 0.25 preview_win_gone $sp \
     && [[ "$(default_of preview)" == false && "$(menu_mark 顯示預覽)" == "-" ]] && ok=1
   ((ok)) || { fail "m6b 預覽關閉鈕：關了之後視窗還在、或勾選／設定沒取消" "視窗數=$(preview_windows $sp) 勾選=$(menu_mark 顯示預覽) defaults=$(default_of preview)"; return; }
