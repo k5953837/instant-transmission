@@ -15,30 +15,19 @@ MODES=${3:-both}
 [[ -f $REEL ]] || { echo "找不到影片 $REEL"; exit 2; }
 REEL=${REEL:A}
 mkdir -p "$OUT"; OUT=${OUT:A}
-BUNDLE_ID="local.instant-transmission"
-APP="/Applications/瞬間移動.app"
-APP_BIN="$APP/Contents/MacOS/瞬間移動"
-ENGINE_PATH="$APP/Contents/Resources/engine/engine"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/it-shots.XXXXXX")
 STATUS="$TMP/status"
 
 OWNED=0
 cleanup() {
   ((OWNED)) || { rm -rf "$TMP"; return; }
-  has_app && menu_cancel
-  scripts/quit_app.sh "$BUNDLE_ID" "$APP_BIN" --kill >/dev/null 2>&1
-  [[ -n "$(engine_pids)" ]] && engine_pids | xargs kill -9 2>/dev/null
+  kill_owned_app
   rm -rf "$TMP"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-[[ -d $APP ]] || { echo "沒有安裝 $APP"; exit 2; }
-[[ -z "$(app_pids)" ]] || { echo "$APP 已經在執行，先結束它再截圖"; exit 2; }
-bundle_running && { echo "有另一份 瞬間移動 正在執行"; exit 2; }
-[[ -z "$(engine_pids)" ]] || { echo "已有包內引擎行程在跑"; exit 2; }
-vcam_locked && { echo "OBS Virtual Camera 正被別的程式使用"; exit 2; }
-[[ "$(osascript -e 'application id "com.obsproject.obs-studio" is running' 2>/dev/null)" == true ]] && { echo "OBS Studio 正在執行（App 啟動時會請它結束）"; exit 2; }
+preflight_app
 screen_locked && { echo "螢幕鎖定中，沒辦法截圖"; exit 2; }
 swift -e 'import CoreGraphics; exit(CGPreflightScreenCaptureAccess() ? 0 : 1)' 2>/dev/null || { echo "沒有螢幕錄製權限，無法用 screencapture -l 截視窗"; exit 2; }
 WINLIST="$TMP/winlist"   # lib.sh 的 menu_cancel 靠它判斷 popUp 選單還在不在
@@ -48,15 +37,9 @@ ln -s "$REEL" "$TMP/reel.mp4"
 mkdir -p "$TMP/data-bg" "$TMP/data-empty"
 mkbg "$TMP/data-bg/background.png" 40 170 40
 
-wins() { "$TMP/winlist" "$1"; }
-# 取視窗 ID（第一欄）：HUD＝layer 25、選單＝layer >= 100；都要在螢幕上且與顯示器相交
-hud_id() { wins "$1" | awk '$2 == 25 && $3 == 1 && $4 == 1 && $7 >= 200 {print $1; exit}'; }
-menu_id() { wins "$1" | awk '$2 >= 100 && $3 == 1 && $4 == 1 {print $1; exit}'; }
-have_hud() { [[ -n "$(hud_id "$1")" ]]; }
-have_menu() { [[ -n "$(menu_id "$1")" ]]; }
-no_menu() { [[ -z "$(menu_id "$1")" ]]; }
-popup_count() { count_lines "^EVENT popup" "$STATUS"; }
-popup_above() { (( $(popup_count) > $1 )); }
+# 取視窗 ID（第一欄）：視窗查詢（menu_win／hud_win／hud_up／menu_win_up／no_menu_win）、popup_count 都在 lib.sh
+hud_id() { hud_win "$1" | awk '{print $1; exit}'; }
+menu_id() { menu_win "$1" | awk '{print $1; exit}'; }
 
 # launch <標籤> <資料夾> <引擎參數> <外觀> [App 參數…]
 launch() {
@@ -73,23 +56,26 @@ shoot() { # shoot <id> <檔名>：只截這個視窗
 }
 # shot_hud <名稱後綴>：等 HUD 出現後截它
 shot_hud() {
-  poll 40 0.25 have_hud $PID || { echo "  沒看到 HUD 視窗（$1）"; return 1; }
+  poll 40 0.25 hud_up $PID || { echo "  沒看到 HUD 視窗（$1）"; return 1; }
   shoot "$(hud_id $PID)" "$1-hud$SUF.png"
 }
 # shot_menu <名稱>：按 ⌃⌥⌘M → 等選單出現在螢幕上 → 截 → Esc 關掉
 shot_menu() {
-  local base; base=$(popup_count)
-  osascript -e 'tell application "System Events" to key code 46 using {control down, option down, command down}'
-  poll 20 0.25 popup_above $base || { echo "  按 ⌃⌥⌘M 沒有 EVENT popup（$1）"; return 1; }
-  poll 20 0.25 have_menu $PID || { echo "  沒看到選單視窗（$1）"; menu_cancel; return 1; }
-  sleep 0.3
+  local rc
+  open_popup_menu $PID; rc=$?
+  case $rc in
+    0) ;;
+    2) echo "  按 ⌃⌥⌘M 的按鍵送不出去（$1）：$(cat "$TMP/chord.err")"; return 1 ;;
+    3) echo "  按 ⌃⌥⌘M 沒有 EVENT popup（$1）"; return 1 ;;
+    *) echo "  沒看到選單視窗（$1）"; menu_cancel; return 1 ;;
+  esac
+  sleep 0.3   # 選單淡入動畫（視窗已在螢幕上，但截圖要等畫面畫完；沒有可輪詢的條件）
   shoot "$(menu_id $PID)" "$1-menu$SUF.png"
-  osascript -e 'tell application "System Events" to key code 53'
-  poll 20 0.25 no_menu $PID || { echo "  Esc 後選單還在"; menu_cancel; }
+  key_esc
+  poll 20 0.25 no_menu_win $PID || { echo "  Esc 後選單還在"; menu_cancel; }
 }
-quit_it() { scripts/quit_app.sh "$BUNDLE_ID" "$APP_BIN" >/dev/null 2>&1; poll 40 0.2 no_app; poll 40 0.2 no_engine; poll 40 0.2 lock_free; }
+quit_it() { scripts/quit_app.sh "$BUNDLE_ID" "$APP_BIN" >/dev/null 2>&1; wait_all_gone; }
 wait_run() { waitlog "^PHASE running" "$STATUS" 120; }
-hot() { osascript -e "tell application \"System Events\" to key code $1 using {control down, option down, command down}"; }
 
 VID="--video-file $TMP/reel.mp4 --crop $CROP --hold 999"
 run_mode() {
@@ -102,12 +88,12 @@ run_mode() {
     shot_hud live
     shot_menu live
     local b=$(state_count gone)
-    hot 17   # ⌃⌥⌘T 消失
-    wait_count gone $b 8 && { sleep 0.5; shot_menu gone; }
-    b=$(state_count live); hot 17; wait_count live $b 8
+    chord 17   # ⌃⌥⌘T 消失
+    wait_count gone $b 8 && wait_row1 已消失 5 && shot_menu gone
+    b=$(state_count live); chord 17; wait_count live $b 8 && wait_row1 輸出中 5
     # 重拍背景：AX 點選單項目（只點這個 App 的選單），倒數期間叫出選單
-    menu_click_rebg
-    poll 40 0.1 in_countdown && shot_menu countdown
+    menu_click "重拍背景…"
+    wait_row1 倒數 5 && shot_menu countdown
   else echo "  live 沒起來：$(tail -3 "$STATUS" | tr '\n' ';')"; fi
   quit_it
   # 沒拍過背景
@@ -117,7 +103,7 @@ run_mode() {
   quit_it
   # 待命
   launch standby "$TMP/data-bg" "$VID" $look --login || { echo "App 沒起來"; return; }
-  sleep 2; shot_menu standby
+  wait_row1 待命 10; shot_menu standby
   quit_it
   # 錯誤：沒有 --video-file、鏡頭名稱不存在
   launch error "$TMP/data-bg" "--camera-name NoSuchCam" $look || { echo "App 沒起來"; return; }
@@ -125,20 +111,6 @@ run_mode() {
   else echo "  error 沒起來：$(tail -3 "$STATUS" | tr '\n' ';')"; fi
   quit_it
 }
-in_countdown() { [[ "$(osascript -e 'tell application "System Events" to get name of menu item 1 of menu 1 of menu bar item 1 of menu bar 1 of process "瞬間移動"' 2>/dev/null)" == 倒數* ]]; }
-menu_click_rebg() {
-  osascript <<'OSA' >/dev/null 2>&1
-tell application "System Events"
-  tell process "瞬間移動"
-    set bar to menu bar item 1 of menu bar 1
-    click bar
-    delay 0.4
-    click menu item "重拍背景…" of menu 1 of bar
-  end tell
-end tell
-OSA
-}
-
 [[ $MODES == light || $MODES == both ]] && run_mode light
 [[ $MODES == dark || $MODES == both ]] && run_mode dark
 echo "---- 完成：$OUT"

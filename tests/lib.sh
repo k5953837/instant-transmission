@@ -91,7 +91,11 @@ count_lines() { local n opt=--; [[ $1 == -E ]] && { opt=-E; shift; }; n=$(comman
 # bundle_pids <執行檔路徑前綴>：命令列含該路徑的行程 pid（pgrep -f 比對整條命令列，含 multiprocessing 子程序）
 bundle_pids() { pgrep -f -- "$1" 2>/dev/null || true; }
 
-# ---------- 已安裝 App 的測試共用（e2e_app.sh、e2e_menu.sh）：呼叫端先設好 APP_BIN、ENGINE_PATH、BUNDLE_ID ----------
+# ---------- 已安裝 App 的測試共用（e2e_app.sh、e2e_menu.sh、shots_ui.sh）：呼叫端要先設好 $TMP（暫存資料夾）----------
+BUNDLE_ID=${BUNDLE_ID:-local.instant-transmission}
+APP=${APP:-/Applications/瞬間移動.app}
+APP_BIN=${APP_BIN:-$APP/Contents/MacOS/瞬間移動}
+ENGINE_PATH=${ENGINE_PATH:-$APP/Contents/Resources/engine/engine}
 # bundle_running：任何路徑的同 bundle id App 正在執行（例如 build/瞬間移動.app）。只比對 APP_BIN 不夠：
 # 下面的 System Events 操作是用行程名稱「瞬間移動」找 App，另一份在跑時會點到使用者的那一份（例如點它的「結束」）。
 bundle_running() { [[ "$(osascript -e "application id \"$BUNDLE_ID\" is running" 2>/dev/null)" == true ]]; }
@@ -101,6 +105,31 @@ has_app() { [[ -n "$(app_pids)" ]]; }
 no_app() { [[ -z "$(app_pids)" ]]; }
 no_engine() { [[ -z "$(engine_pids)" ]]; }
 lock_free() { ! vcam_locked; }
+lock_state() { vcam_locked && echo 持有 || echo 空閒; }   # 給失敗訊息用
+# all_gone：App、包內引擎都消失、虛擬鏡頭鎖也釋放。wait_all_gone [次數]：每 0.2 秒看一次（預設 100 次＝20 秒）
+all_gone() { no_app && no_engine && lock_free; }
+wait_all_gone() { poll ${1:-100} 0.2 all_gone; }
+
+# preflight_app：跑測試前的共用事前檢查，任何一項不過就印原因、以結束碼 2 離開（呼叫端要在這之後才設「清理可以結束 App」的記號）。
+# 不含各腳本自己的額外檢查（e2e_menu 的登入項目 plist、shots_ui 的螢幕錄製權限…）。
+preflight_app() {
+  [[ -d $APP ]] || { echo "沒有安裝 $APP，先跑 scripts/build_app.sh"; exit 2; }
+  [[ -z "$(app_pids)" ]] || { echo "$APP 已經在執行，先結束它再測"; exit 2; }
+  bundle_running && { echo "有另一份 瞬間移動（$BUNDLE_ID，例如 build/ 裡的）正在執行，先結束它再測"; exit 2; }
+  [[ -z "$(engine_pids)" ]] || { echo "已有包內引擎行程在跑，先處理再測"; exit 2; }
+  vcam_locked && { echo "OBS Virtual Camera 正被別的程式使用，先關掉再測"; exit 2; }
+  # 測試沒設 IT_TEST_CONTROL 時，外殼啟動會真的請 OBS Studio 結束：別替使用者關掉正在錄影／直播的 OBS
+  [[ "$(osascript -e 'application id "com.obsproject.obs-studio" is running' 2>/dev/null)" == true ]] \
+    && { echo "OBS Studio 正在執行（App 啟動時會請它結束），先自己關掉再測"; exit 2; }
+  return 0
+}
+# kill_owned_app：清理用。只能在 preflight_app 通過之後呼叫（保證測試開始時沒有任何實例，現在剩下的都是本測試開的，--kill 才不會收到使用者的）
+kill_owned_app() {
+  has_app && menu_cancel   # 選單若還開著，quit 的 Apple Event 會被擋住
+  scripts/quit_app.sh "$BUNDLE_ID" "$APP_BIN" --kill >/dev/null 2>&1
+  [[ -n "$(engine_pids)" ]] && engine_pids | xargs kill -9 2>/dev/null
+  return 0
+}
 
 # 狀態檔（IT_TEST_STATUS，路徑放在 $STATUS）的查詢。charging（集氣中，手勢進度的閃動）不算狀態切換：它會在 live／gone 之間隨手勢進度冒出來
 state_events() { count_lines -E "^EVENT state (vanishing|gone|returning|live)$" "$STATUS"; }
@@ -108,6 +137,11 @@ state_count() { count_lines "^EVENT state $1\$" "$STATUS"; }
 last_state() { command grep -E '^EVENT state (vanishing|gone|returning|live)$' "$STATUS" | tail -1 | awk '{print $3}'; }
 last_is() { [[ "$(last_state)" == "$1" ]]; }
 count_above() { (( $(state_count "$1") > $2 )); }
+# 第一行狀態文字（外殼每次 refresh 寫一行 EVENT row1 <文字>）：用狀態檔等待，不必輪詢 AX
+last_row1() { command grep '^EVENT row1 ' "$STATUS" | tail -1 | cut -c12-; }
+row1_event_has() { [[ "$(last_row1)" == "$1"* ]]; }
+# wait_row1 <文字開頭> <逾時秒>：等最後一個 EVENT row1 以這個開頭
+wait_row1() { poll $(( $2 * 4 )) 0.25 row1_event_has "$1"; }
 # wait_last <state> <逾時秒>：等最後一個狀態事件變成 state
 wait_last() { poll $(( $2 * 4 )) 0.25 last_is "$1"; }
 # wait_count <state> <大於這個數> <逾時秒>：等某狀態事件的累計次數超過 base
@@ -132,9 +166,13 @@ finder_front() { [[ "$(front_app)" == Finder ]]; }
 # ---------- 視窗（CGWindowList；呼叫端先 build_winlist，並把編出來的路徑放進 $WINLIST）----------
 # app_wins <pid> [標題片段]：每行 id layer onscreen ondisplay x y w h 標題（細節見 tests/winlist.swift；標題在最後、可能含空白）
 app_wins() { "$WINLIST" "$@"; }
-# menu_win <pid>：印出第一個在螢幕上、與顯示器相交的 layer >= 100 視窗（選單）；沒有就回 1
-menu_win() { app_wins "$1" | awk '$2 >= 100 && $3 == 1 && $4 == 1 {print; found = 1; exit} END {exit !found}'; }
-hud_win() { app_wins "$1" | awk '$2 == 25 && $3 == 1 && $4 == 1 && $7 >= 200 {found = 1} END {exit !found}'; }
+# _win_where menu|hud <pid>：印出第一個符合的視窗行（都要在螢幕上且與顯示器相交；選單＝layer >= 100，HUD＝layer 25 且寬 >= 200）；沒有就回 1
+_win_where() {
+  app_wins "$2" | awk -v kind="$1" '$3 == 1 && $4 == 1 && (kind == "menu" ? $2 >= 100 : ($2 == 25 && $7 >= 200)) {print; found = 1; exit} END {exit !found}'
+}
+menu_win() { _win_where menu "$1"; }
+hud_win() { _win_where hud "$1"; }
+hud_up() { hud_win "$1" >/dev/null; }
 menu_win_up() { menu_win "$1" >/dev/null; }
 no_menu_win() { ! menu_win "$1" >/dev/null; }
 
@@ -154,10 +192,8 @@ menu_cancel() {
   poll 10 0.1 no_menu_win $p
 }
 
-# front_pid：最前面程式的 unix pid（System Events）；查不到印空字串
-front_pid() { osascript -e 'tell application "System Events" to get unix id of first process whose frontmost is true' 2>/dev/null; }
-# front_known：查得到最前面程式的 pid（System Events 偶爾在切換程式的瞬間答不出來）
-front_known() { [[ -n "$(front_pid)" ]]; }
+# front_pid：最前面程式的 unix pid（lsappinfo；螢幕鎖定時是 loginwindow）；查不到印空字串
+front_pid() { lsappinfo info -only pid "$(lsappinfo front 2>/dev/null)" 2>/dev/null | command sed -n 's/^"pid"=\([0-9]*\)$/\1/p'; }
 # front_is_ours：最前面的程式是 瞬間移動 外殼或它的包內引擎——「搶走焦點」的真正定義。
 # 前景是別的程式（Finder、Slack、使用者剛好點的任何 App）都不算：不能要求前景「剛好還是 Finder」，使用者隨時可能自己切換。
 # 結束碼：0 是我們的；1 不是（前景是別的程式）；2 查不到前景（未知）。
@@ -185,3 +221,106 @@ dock_report() { local p; for p in "$@"; do printf 'pid %s=%s ' "$p" "$(app_type 
 
 # build_winlist <輸出路徑>：編 tests/winlist.swift（列出某 pid 的視窗：ID／layer／是否在螢幕上／是否與顯示器相交／範圍）
 build_winlist() { swiftc -O tests/winlist.swift -o "$1" 2>"$1.err"; }
+
+# ---------- 選單與鍵盤（System Events：只動「瞬間移動」行程；呼叫端要設好 $TMP）----------
+# menu_click <項目…>：打開選單、依序點路徑上的項目（中間的是子選單）。失敗時把選單關掉（開著的選單會擋住 App 的結束事件）並回非 0，stderr 留在 $TMP/menu.err
+menu_click() {
+  osascript - "$@" >/dev/null 2>"$TMP/menu.err" <<'OSA' && return 0
+on run argv
+  tell application "System Events"
+    tell process "瞬間移動"
+      set bar to menu bar item 1 of menu bar 1
+      click bar
+      delay 0.4
+      set cur to menu 1 of bar
+      repeat with i from 1 to count of argv
+        set mi to menu item (item i of argv) of cur
+        click mi
+        if i < (count of argv) then
+          delay 0.4
+          set cur to menu 1 of mi
+        end if
+      end repeat
+    end tell
+  end tell
+end run
+OSA
+  menu_cancel
+  return 1
+}
+# menu_mark <項目…>：讀路徑最後一個項目的勾選記號（✓ 或 -；項目不存在就失敗、印空字串）。選單關著也讀得到（外殼每次狀態改變都會更新項目）。
+menu_mark() {
+  osascript - "$@" 2>/dev/null <<'OSA'
+on run argv
+  tell application "System Events"
+    tell process "瞬間移動"
+      set cur to menu 1 of menu bar item 1 of menu bar 1
+      repeat with i from 1 to (count of argv) - 1
+        set cur to menu 1 of menu item (item i of argv) of cur
+      end repeat
+      -- 項目不存在要讓 osascript 失敗（呼叫端拿到空字串），不能被當成「沒勾選」；只有讀記號這一步的錯誤（沒勾選時可能讀不到）才算 "-"
+      set mi to menu item (item -1 of argv) of cur
+      if not (exists mi) then error "沒有項目 " & (item -1 of argv)
+      try
+        set v to value of attribute "AXMenuItemMarkChar" of mi
+        if v is missing value then return "-"
+        return v as text
+      on error
+        return "-"
+      end try
+    end tell
+  end tell
+end run
+OSA
+}
+# menu_cameras：列出「鏡頭」子選單的項目名稱（每行一個，跳過分隔線）。要打開選單才會重建清單。
+menu_cameras() {
+  osascript - 2>"$TMP/menu.err" <<'OSA'
+tell application "System Events"
+  tell process "瞬間移動"
+    set bar to menu bar item 1 of menu bar 1
+    click bar
+    delay 0.4
+    set top to menu 1 of bar
+    click menu item "鏡頭" of top
+    delay 0.5
+    set out to ""
+    repeat with mi in menu items of menu 1 of menu item "鏡頭" of top
+      set nm to name of mi
+      if nm is not missing value then set out to out & nm & linefeed
+    end repeat
+    try
+      perform action "AXCancel" of top
+    end try
+    return out
+  end tell
+end tell
+OSA
+}
+# 第一行狀態（選單項目 1 的名稱）；選單關著也讀得到。等它變化用 wait_row1（狀態檔），這個留給最後的斷言
+row1() {
+  osascript -e 'tell application "System Events" to tell process "瞬間移動" to get name of menu item 1 of menu 1 of menu bar item 1 of menu bar 1' 2>/dev/null
+}
+row1_has() { [[ "$(row1)" == "$1"* ]]; }
+menu_has() { # 主選單有沒有這個名稱的項目（例如「開始」「停止」「消失」「出現」）
+  [[ "$(osascript -e "tell application \"System Events\" to tell process \"瞬間移動\" to exists menu item \"$1\" of menu 1 of menu bar item 1 of menu bar 1" 2>/dev/null)" == true ]]
+}
+# chord <key code>：按 ⌃⌥⌘ + 該鍵（T＝17、M＝46）；key_esc：按 Esc（正在追蹤的選單會收起來）
+chord() { osascript -e "tell application \"System Events\" to key code $1 using {control down, option down, command down}"; }
+key_esc() { osascript -e 'tell application "System Events" to key code 53' >/dev/null 2>&1; }
+# finder_to_front：把 Finder 放到最前面並等它真的到前景（回 0 才算成功）
+finder_to_front() {
+  osascript -e 'tell application "Finder" to activate' >/dev/null 2>&1
+  poll 20 0.1 finder_front
+}
+# popup_count／popup_above <n>：狀態檔裡 EVENT popup（⌃⌥⌘M 叫出選單）的累計數／是否超過 n
+popup_count() { count_lines "^EVENT popup" "$STATUS"; }
+popup_above() { (( $(popup_count) > $1 )); }
+# open_popup_menu <pid>：按 ⌃⌥⌘M 叫出選單，等 EVENT popup 與螢幕上的選單視窗。結束碼：0 成功；2 按鍵送不出去（原因在 $TMP/chord.err）；
+# 3 按了但 5 秒內沒有 EVENT popup；4 有 EVENT popup 但螢幕上沒有選單視窗。
+open_popup_menu() {
+  local base; base=$(popup_count)
+  chord 46 2>"$TMP/chord.err" >/dev/null || return 2
+  poll 20 0.25 popup_above $base || return 3
+  poll 20 0.25 menu_win_up $1 || return 4
+}

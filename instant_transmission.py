@@ -19,6 +19,7 @@ import fcntl
 import json
 import os
 import queue
+import select
 import signal
 import sys
 import threading
@@ -644,18 +645,19 @@ def _make_accessory():
         print("⚠️ 無法把引擎設成 accessory：", e)
 
 
-def _install_usr1(remote_toggle) -> None:
-    """外部觸發：kill -USR1 <pid> 等於按 v（方便測試，或綁快捷鍵）。
+def _watch_usr1():
+    """外部觸發：kill -USR1 <pid> 等於按 v（方便測試，或綁快捷鍵）。只有 CLI 模式用。
 
-    要重複呼叫（重新宣告）：MacBook 內建鏡頭開始出畫面約 1 秒後，macOS 系統的人像／反應特效（VFX 框架，
-    在 com.apple.cmio.portraitblur.pteffect_init 佇列上初始化）會對「整個行程」呼叫
-    sigaction(SIGUSR1/SIGUSR2, SIG_IGN)，把我們的處理常式蓋掉（Python 的 signal.getsignal 看不出來，
-    因為它回報的是 Python 這層記的值）。實測 SIGTERM／SIGHUP／SIGINT 沒被動到，iPhone（接續互通）鏡頭也不會。
-
-    只有 CLI 模式（ctl is None）才重複呼叫：控制模式（App 內的引擎）只在啟動時裝一次，之後不再重裝——
-    那個 VFX 框架很可能自己也會對行程送 SIGUSR1，重裝後處理常式會被它誤觸發，通話中突然消失；App 走 stdin 控制，用不到這個訊號。
-    """
-    signal.signal(signal.SIGUSR1, lambda *_: remote_toggle.__setitem__(0, True))
+    不用 signal handler：MacBook 內建鏡頭開始出畫面約 1 秒後，macOS 的人像／反應特效（VFX 框架）會對「整個行程」
+    sigaction(SIGUSR1/SIGUSR2, SIG_IGN)，把處理常式蓋掉。改用 kqueue 的 EVFILT_SIGNAL：它在訊號被忽略時仍會記錄「送達」，
+    所以行程要先 SIG_IGN（main() 做；預設動作是終止行程），再由主迴圈每圈非阻塞輪詢 kqueue 即可，不必重複重裝。
+    回傳 kqueue；系統不支援時回傳 None（外部觸發失效，其他功能不受影響）。"""
+    try:
+        kq = select.kqueue()
+        kq.control([select.kevent(signal.SIGUSR1, filter=select.KQ_FILTER_SIGNAL, flags=select.KQ_EV_ADD)], 0, 0)
+        return kq
+    except (AttributeError, OSError):
+        return None
 
 
 def run_engine(args, ctl: Control | None, remote_toggle) -> None:
@@ -676,8 +678,6 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
                 raise NoCamera(f"讀不到影片檔 {args.video_file}")
         else:
             cap, first = open_camera(args.camera_name, args.width, args.height)
-            if ctl is None:  # 只有 CLI 才補裝：控制模式由外殼走 stdin 控制，不再碰 SIGUSR1（見 _install_usr1）
-                _install_usr1(remote_toggle)  # 鏡頭一開，系統特效可能已經把 SIGUSR1 設成忽略
         print(f"📷 使用鏡頭：{cap.name}（pid {os.getpid()}）")
         H, W = first.shape[:2]
         if (W, H) != (args.width, args.height):
@@ -730,16 +730,11 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
                 ctl.emit("need_bg")
         print("🫵  兩指併攏放眉心 → 瞬間移動。再做一次 → 回來。按 v 手動切換、b 重拍背景、q 離開。")
         last_alive = time.time()
-        usr1_at = last_alive
+        usr1_kq = None if ctl else _watch_usr1()  # 控制模式不監聽 SIGUSR1（外殼走 stdin；main() 已設成忽略）
         while True:
             now = time.time()
-            if ctl is None and now - usr1_at >= 0.5:
-                # 只在 CLI 模式：系統特效是鏡頭出畫面「之後」才非同步蓋掉 SIGUSR1，只在開鏡頭後裝一次不夠；
-                # 定時重新宣告，最壞只會漏掉蓋掉後 0.5 秒內的訊號（sigaction 幾乎沒成本）。
-                # 控制模式不做：蓋掉 SIGUSR1 的 VFX 框架很可能自己也會在內部對行程送這個訊號，
-                # 重新裝回處理常式會讓它變成「假的消失指令」，在視訊通話中途誤觸發；外殼改用 stdin 控制，不需要這個訊號。
-                usr1_at = now
-                _install_usr1(remote_toggle)
+            if usr1_kq is not None and usr1_kq.control(None, 4, 0):
+                remote_toggle[0] = True
             if ctl:
                 if ctl.quit.is_set():
                     break
@@ -966,7 +961,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _quit)
     signal.signal(signal.SIGHUP, _quit)
     remote_toggle = [False]
-    _install_usr1(remote_toggle)
+    signal.signal(signal.SIGUSR1, signal.SIG_IGN)  # 預設動作是終止行程：CLI 由 _watch_usr1 用 kqueue 接，控制模式（stdin）直接忽略
 
     ctl = Control() if args.control else None
     if ctl is None:

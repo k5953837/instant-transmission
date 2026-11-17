@@ -79,10 +79,9 @@ final class HUDController {
         })
     }
 
-    /// 把面板放到滑鼠所在螢幕的正中央；找不到任何螢幕時回傳 false（呼叫端就不顯示，與 AppDelegate.menuOrigin 的處理一致）。
+    /// 把面板放到滑鼠所在螢幕的正中央；找不到任何螢幕時回傳 false（呼叫端就不顯示，與 AppDelegate.menuOrigin 的處理一致；兩邊共用 NSScreen.underCursor）。
     private func position(_ p: NSPanel) -> Bool {
-        let mouse = NSEvent.mouseLocation
-        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main ?? NSScreen.screens.first else { return false }
+        guard let screen = NSScreen.underCursor else { return false }
         let f = screen.frame
         p.setFrameOrigin(NSPoint(x: f.midX - p.frame.width / 2, y: f.midY - p.frame.height / 2))
         return true
@@ -170,5 +169,13 @@ final class HUDController {
         l.preferredMaxLayoutWidth = contentWidth
         l.isSelectable = false
         return l
+    }
+}
+
+extension NSScreen {
+    /// 滑鼠所在的螢幕；游標不在任何螢幕內時退到主螢幕、再退到第一個螢幕；一個螢幕都沒有才是 nil。
+    static var underCursor: NSScreen? {
+        let mouse = NSEvent.mouseLocation
+        return screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) ?? main ?? screens.first
     }
 }

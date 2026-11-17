@@ -1,9 +1,9 @@
 #!/bin/bash
 # 請一個 macOS App 結束，並等到它的行程真的消失。
 # 用法：scripts/quit_app.sh <bundle-id> <執行檔路徑> [--kill]
-#   流程：osascript quit（最多等 2 秒）→ SIGTERM（外殼會走正常的結束流程，最多等 12 秒）→ 加了 --kill 才送 SIGKILL。
-#   為什麼 2 秒就改送 SIGTERM：App 的選單開著時（選單追蹤迴圈不處理 Apple Event）quit 會一直卡著，實測 SIGTERM 才走得通
-#   （外殼的訊號處理排在 .common 模式的 run loop 上，追蹤迴圈裡也會跑）；SIGTERM 與 quit 進的是同一條 NSApp.terminate 結束流程，早送沒有副作用。
+#   流程：SIGTERM（外殼走正常的結束流程，最多等 12 秒）→ 還沒結束才補一次 osascript quit（最多等 3 秒）→ 加了 --kill 才送 SIGKILL。
+#   為什麼先送 SIGTERM：外殼的訊號處理排在 .common 模式的 run loop 上，選單開著（追蹤迴圈）時也會跑；
+#   Apple Event 在選單追蹤中不會被處理，osascript quit 會一直卡著。SIGTERM 與 quit 進的是同一條 NSApp.terminate 結束流程，沒有副作用。
 #   沒加 --kill 又還沒結束：印出剩下的 pid、結束碼 1（強制 SIGKILL 會留下孤兒引擎，只有自己開的測試實例才該用）。
 # 「執行檔路徑」用來找行程（pgrep -f 比對整條命令列），所以包內引擎與 multiprocessing 子程序只要命令列以這個路徑開頭也算。
 set -u
@@ -26,17 +26,17 @@ wait_gone() {
 
 [[ -z "$(pids)" ]] && exit 0
 echo "結束正在執行的 $EXE"
-# osascript 放背景：App 的選單開著時（選單追蹤迴圈不處理 Apple Event）它會一直卡著不返回（實測超過 2 分鐘），不能讓它拖長「最多等 2 秒」
-osascript -e "tell application id \"$BUNDLE_ID\" to quit" >/dev/null 2>&1 &
-OSA_PID=$!
-if ! wait_gone 2; then
-  kill "$OSA_PID" 2>/dev/null || true
-  wait "$OSA_PID" 2>/dev/null || true   # 收掉背景工作，免得 bash 在輸出裡印 Terminated
-  echo "2 秒內沒結束（選單開著時 Apple Event 不會被處理），改送 SIGTERM"
-  pids | xargs kill -TERM 2>/dev/null || true
-  if ! wait_gone 12; then
+pids | xargs kill -TERM 2>/dev/null || true
+if ! wait_gone 12; then
+  # 照理不會走到這：SIGTERM 路徑沒結束才補 osascript（放背景，卡住時不拖長等待）
+  echo "SIGTERM 12 秒內沒結束，補送 osascript quit"
+  osascript -e "tell application id \"$BUNDLE_ID\" to quit" >/dev/null 2>&1 &
+  OSA_PID=$!
+  if ! wait_gone 3; then
+    kill "$OSA_PID" 2>/dev/null || true
+    wait "$OSA_PID" 2>/dev/null || true   # 收掉背景工作，免得 bash 在輸出裡印 Terminated
     if ((KILL)); then
-      echo "12 秒內沒結束，送 SIGKILL"
+      echo "仍沒結束，送 SIGKILL"
       pids | xargs kill -9 2>/dev/null || true
       wait_gone 3 || { echo "SIGKILL 後仍有行程：$(pids | tr '\n' ' ')" >&2; exit 1; }
     else

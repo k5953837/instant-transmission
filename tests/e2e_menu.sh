@@ -17,10 +17,6 @@ zmodload zsh/datetime   # $EPOCHREALTIME
 REEL=${1:?用法：tests/e2e_menu.sh <reel.mp4>}
 [[ -f $REEL ]] || { echo "找不到影片 $REEL"; exit 2; }
 REEL=${REEL:A}
-BUNDLE_ID="local.instant-transmission"
-APP="/Applications/瞬間移動.app"
-APP_BIN="$APP/Contents/MacOS/瞬間移動"
-ENGINE_PATH="$APP/Contents/Resources/engine/engine"
 LOGIN_PLIST="$HOME/Library/LaunchAgents/local.instant-transmission.plist"
 TEST_DOMAIN="local.instant-transmission.test"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/it-menu.XXXXXX")
@@ -28,98 +24,13 @@ DATA="$TMP/data"
 STATUS="$TMP/status"
 BG="$DATA/background.png"
 
-# 打開選單、依序點路徑上的項目（中間的是子選單）。失敗時把選單關掉（開著的選單會擋住 App 的結束事件）並回非 0。
-cat > "$TMP/menu_click.applescript" <<'OSA'
-on run argv
-  tell application "System Events"
-    tell process "瞬間移動"
-      set bar to menu bar item 1 of menu bar 1
-      click bar
-      delay 0.4
-      set cur to menu 1 of bar
-      repeat with i from 1 to count of argv
-        set mi to menu item (item i of argv) of cur
-        click mi
-        if i < (count of argv) then
-          delay 0.4
-          set cur to menu 1 of mi
-        end if
-      end repeat
-    end tell
-  end tell
-end run
-OSA
-# 讀路徑最後一個項目的勾選記號（✓ 或 -；項目不存在就失敗、印空字串）。選單關著也讀得到（外殼每次狀態改變都會更新項目）。
-cat > "$TMP/menu_mark.applescript" <<'OSA'
-on run argv
-  tell application "System Events"
-    tell process "瞬間移動"
-      set cur to menu 1 of menu bar item 1 of menu bar 1
-      repeat with i from 1 to (count of argv) - 1
-        set cur to menu 1 of menu item (item i of argv) of cur
-      end repeat
-      -- 項目不存在要讓 osascript 失敗（呼叫端拿到空字串），不能被當成「沒勾選」；只有讀記號這一步的錯誤（沒勾選時可能讀不到）才算 "-"
-      set mi to menu item (item -1 of argv) of cur
-      if not (exists mi) then error "沒有項目 " & (item -1 of argv)
-      try
-        set v to value of attribute "AXMenuItemMarkChar" of mi
-        if v is missing value then return "-"
-        return v as text
-      on error
-        return "-"
-      end try
-    end tell
-  end tell
-end run
-OSA
-# 列出「鏡頭」子選單的項目名稱（每行一個，跳過分隔線）。要打開選單才會重建清單。
-cat > "$TMP/menu_cameras.applescript" <<'OSA'
-tell application "System Events"
-  tell process "瞬間移動"
-    set bar to menu bar item 1 of menu bar 1
-    click bar
-    delay 0.4
-    set top to menu 1 of bar
-    click menu item "鏡頭" of top
-    delay 0.5
-    set out to ""
-    repeat with mi in menu items of menu 1 of menu item "鏡頭" of top
-      set nm to name of mi
-      if nm is not missing value then set out to out & nm & linefeed
-    end repeat
-    try
-      perform action "AXCancel" of top
-    end try
-    return out
-  end tell
-end tell
-OSA
-
-# menu_click <項目…>：失敗時 stderr 留在 $TMP/menu.err
-menu_click() {
-  osascript "$TMP/menu_click.applescript" "$@" >/dev/null 2>"$TMP/menu.err" && return 0
-  menu_cancel
-  return 1
-}
-menu_mark() { osascript "$TMP/menu_mark.applescript" "$@" 2>/dev/null; }
-# 第一行狀態（選單項目 1 的名稱）；選單關著也讀得到
-row1() {
-  osascript -e 'tell application "System Events" to tell process "瞬間移動" to get name of menu item 1 of menu 1 of menu bar item 1 of menu bar 1' 2>/dev/null
-}
-row1_has() { [[ "$(row1)" == "$1"* ]]; }
-menu_has() { # 主選單有沒有這個名稱的項目（例如「開始」「停止」「消失」「出現」）
-  [[ "$(osascript -e "tell application \"System Events\" to tell process \"瞬間移動\" to exists menu item \"$1\" of menu 1 of menu bar item 1 of menu bar 1" 2>/dev/null)" == true ]]
-}
+# 選單操作（menu_click／menu_mark／menu_cameras／row1／row1_has／menu_has）與按鍵都在 lib.sh；等第一行文字變化用 wait_row1（狀態檔 EVENT row1）。
 
 OWNED=0   # 事前檢查通過後才設 1：檢查沒過（使用者自己的 App／引擎在跑）時，清理絕不能去結束它們
 LOGIN_PLIST_MINE=0   # m7 在「確認 plist 事前不存在」之後、點選單建立它之前設 1：只有本測試建的 plist，清理才會刪
 cleanup() {
   ((OWNED)) || { rm -rf "$TMP"; return; }
-  has_app && menu_cancel
-  # 這個 App 是本測試開的（事前檢查保證測試開始時沒有任何實例），所以 --kill 只會收到自己的
-  scripts/quit_app.sh "$BUNDLE_ID" "$APP_BIN" --kill >/dev/null 2>&1
-  # 事前檢查保證測試開始時沒有任何包內引擎，所以現在剩下的都是這次測試留下的
-  [[ -n "$(engine_pids)" ]] && engine_pids | xargs kill -9 2>/dev/null
+  kill_owned_app
   # 登入項目 plist 是使用者真實設定的同一個路徑：只刪本測試自己建的（App 已先結束，不會再被它重建）
   ((LOGIN_PLIST_MINE)) && rm -f "$LOGIN_PLIST"
   defaults delete $TEST_DOMAIN 2>/dev/null
@@ -129,13 +40,7 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM HUP   # 被中斷（含關掉終端機的 HUP）時也要走 EXIT 的清理
 
 # ---------- 事前檢查 ----------
-[[ -d $APP ]] || { echo "沒有安裝 $APP，先跑 scripts/build_app.sh"; exit 2; }
-[[ -z "$(app_pids)" ]] || { echo "$APP 已經在執行，先結束它再測"; exit 2; }
-bundle_running && { echo "有另一份 瞬間移動（$BUNDLE_ID，例如 build/ 裡的）正在執行，先結束它再測"; exit 2; }
-[[ -z "$(engine_pids)" ]] || { echo "已有包內引擎行程在跑，先處理再測"; exit 2; }
-vcam_locked && { echo "OBS Virtual Camera 正被別的程式使用，先關掉再測"; exit 2; }
-[[ "$(osascript -e 'application id "com.obsproject.obs-studio" is running' 2>/dev/null)" == true ]] \
-  && { echo "OBS Studio 正在執行（App 啟動時會請它結束），先自己關掉再測"; exit 2; }
+preflight_app
 # 登入項目 plist 是使用者真的設定（同一個路徑）：已經有就不測，免得測試去關掉使用者開的登入項目
 [[ -e $LOGIN_PLIST ]] && { echo "$LOGIN_PLIST 已存在（使用者自己開的登入項目），先到選單關掉再測"; exit 2; }
 command -v swiftc >/dev/null || { echo "找不到 swiftc（要用它編 tests/winlist.swift，m6 查預覽視窗用）"; exit 2; }
@@ -208,11 +113,11 @@ case_m1() {
   boot_app m1 || { fail "m1 停止／開始：App 沒進入執行中" "$(tail -3 "$STATUS" | tr '\n' ';')"; return; }
   menu_click 停止 || { fail "m1 停止／開始：點不到「停止」" "$(cat "$TMP/menu.err")"; return; }
   local ok=0
-  poll 60 0.25 no_engine && poll 40 0.2 lock_free && poll 20 0.25 row1_has 待命 && menu_has 開始 && ok=1
-  ((ok)) || { fail "m1 停止" "引擎=$(engine_pids | tr '\n' ' ') 鎖=$(vcam_locked && echo 持有 || echo 空閒) 第一行=$(row1)"; return; }
+  poll 60 0.25 no_engine && poll 40 0.2 lock_free && wait_row1 待命 5 && row1_has 待命 && menu_has 開始 && ok=1
+  ((ok)) || { fail "m1 停止" "引擎=$(engine_pids | tr '\n' ' ') 鎖=$(lock_state) 第一行=$(row1)"; return; }
   menu_click 開始 || { fail "m1 停止／開始：點不到「開始」" "$(cat "$TMP/menu.err")"; return; }
   ok=0
-  wait_phase_above running 1 30 && has_engine && poll 20 0.25 row1_has 輸出中 && ok=1
+  wait_phase_above running 1 30 && has_engine && wait_row1 輸出中 5 && row1_has 輸出中 && ok=1
   ((ok)) || { fail "m1 開始：沒有回到輸出中" "第一行=$(row1) 引擎=$(engine_pid)"; return; }
   readback live "$TMP/m1.jpg" 12 \
     && pass "m1 停止／開始：停止 → 引擎行程消失、鎖釋放、第一行「待命中」；開始 → 引擎回來、第一行「輸出中」、讀回是真實畫面（$READBACK_WHY）" \
@@ -224,14 +129,14 @@ case_m2() {
   local base ok=0
   base=$(state_count gone)
   menu_click 消失 || { fail "m2 消失／出現：點不到「消失」" "$(cat "$TMP/menu.err")"; return; }
-  wait_count gone $base 10 && poll 20 0.25 row1_has 已消失 && menu_has 出現 && ok=1
+  wait_count gone $base 10 && wait_row1 已消失 5 && row1_has 已消失 && menu_has 出現 && ok=1
   ((ok)) || { fail "m2 消失：沒有進入已消失" "最後狀態=$(last_state) 第一行=$(row1)"; return; }
   readback green "$TMP/m2a.jpg" 12 || { fail "m2 消失：讀回不是背景板" "$READBACK_WHY"; return; }
   local why1=$READBACK_WHY
   base=$(state_count live)
   menu_click 出現 || { fail "m2 消失／出現：點不到「出現」" "$(cat "$TMP/menu.err")"; return; }
   ok=0
-  wait_count live $base 10 && poll 20 0.25 row1_has 輸出中 && menu_has 消失 && ok=1
+  wait_count live $base 10 && wait_row1 輸出中 5 && row1_has 輸出中 && menu_has 消失 && ok=1
   ((ok)) || { fail "m2 出現：沒有回到輸出中" "最後狀態=$(last_state) 第一行=$(row1)"; return; }
   readback live "$TMP/m2b.jpg" 12 \
     && pass "m2 消失／出現：消失 → 第一行「已消失」、項目變「出現」、讀回是背景板（$why1）；出現 → 讀回是真實畫面（$READBACK_WHY）" \
@@ -239,49 +144,46 @@ case_m2() {
 }
 
 # ---------- m3 ----------
-# 倒數期間第一行是「倒數 n…」：每約 0.2 秒讀一次，收集 n 的出現順序，應該剛好是 5 4 3 2 1。
+# 倒數期間第一行是「倒數 n…」：外殼每次 refresh 都把第一行寫進狀態檔（EVENT row1），倒數結束後從點擊之後新增的行取出 n 的出現順序，應該剛好是 5 4 3 2 1。
+# 沒有人輪詢 AX：不受輪詢間隔影響，也不會漏看到只出現一瞬間的數字。
+countdown_done() { # 點擊後新增的 EVENT row1 裡出現過倒數、而且最後一行已經不是倒數
+  local rows; rows=$(command grep '^EVENT row1 ' "$STATUS" | tail -n +$(( ROW1_BASE + 1 )))
+  [[ $rows == *"倒數 "* && "$(tail -1 <<<"$rows")" != "EVENT row1 倒數"* ]]
+}
+# bg_changed：背景檔的內容與 mtime 都和事前不同
+bg_changed() { [[ "$(shasum -a 1 < "$M3_WATCH")" != $M3_SHA0 && "$(stat -f %Fm "$M3_WATCH")" != $M3_MT0 ]]; }
+# m3_settled：消失後讀回的畫面已經像新背景（與新背景的差 < 30），取到的圖放在 $TMP/m3.jpg
+m3_settled() { grab "$TMP/m3.jpg" && (( $(mean_diff "$TMP/m3.jpg" "$BG") < 30 )); }
 case_m3() {
-  local watch="${E2E_M3_WATCH:-$BG}"   # 要盯的背景檔（預設是真的 <IT_DATA_DIR>/background.png）
-  local sha0 mt0 sha1 mt1 r n last="" seen=() t0=$EPOCHREALTIME re='倒數 ([0-9])'
-  sha0=$(shasum -a 1 < "$watch"); mt0=$(stat -f %Fm "$watch")
-  is_green "$watch" 2>/dev/null || { fail "m3 重拍背景：事前背景檔不是背景板（測試環境不對）"; return; }
+  M3_WATCH="${E2E_M3_WATCH:-$BG}"   # 要盯的背景檔（預設是真的 <IT_DATA_DIR>/background.png）
+  local seen r
+  M3_SHA0=$(shasum -a 1 < "$M3_WATCH"); M3_MT0=$(stat -f %Fm "$M3_WATCH")
+  is_green "$M3_WATCH" 2>/dev/null || { fail "m3 重拍背景：事前背景檔不是背景板（測試環境不對）"; return; }
+  ROW1_BASE=$(count_lines "^EVENT row1 " "$STATUS")
   menu_click "重拍背景…" || { fail "m3 重拍背景：點不到「重拍背景…」" "$(cat "$TMP/menu.err")"; return; }
-  while (( EPOCHREALTIME - t0 < 25 )); do
-    r=$(row1)
-    if [[ $r =~ $re ]]; then
-      n=$match[1]
-      [[ $n != $last ]] && { seen+=($n); last=$n; }
-    elif ((${#seen})); then
-      break   # 倒數結束（第一行不再是倒數）
-    fi
-    sleep 0.1
-  done
-  [[ "${seen[*]}" == "5 4 3 2 1" ]] || { fail "m3 重拍背景：倒數沒有 5→1" "看到的順序：${seen[*]:-（沒有倒數）}"; return; }
+  poll 100 0.25 countdown_done   # 倒數 5 秒，上限 25 秒
+  seen=$(command grep '^EVENT row1 ' "$STATUS" | tail -n +$(( ROW1_BASE + 1 )) | command sed -n 's/^EVENT row1 倒數 \([0-9]\).*/\1/p' | uniq | tr '\n' ' ')
+  seen=${seen% }
+  [[ $seen == "5 4 3 2 1" ]] || { fail "m3 重拍背景：倒數沒有 5→1" "看到的順序：${seen:-（沒有倒數）}"; return; }
   # 引擎收齊 20 張畫面、存檔、回 bg_saved 之後，背景檔才會換
-  local changed=0
-  for ((n = 0; n < 60; n++)); do
-    sha1=$(shasum -a 1 < "$watch"); mt1=$(stat -f %Fm "$watch")
-    [[ $sha1 != $sha0 && $mt1 != $mt0 ]] && { changed=1; break; }
-    sleep 0.25
-  done
-  ((changed)) || { fail "m3 重拍背景：倒數完 15 秒內背景檔沒換（mtime／內容都沒變）" "倒數 ${seen[*]}，$watch"; return; }
-  is_live "$watch" 2>/dev/null || { fail "m3 重拍背景：背景檔換了但仍是背景板綠色或讀不到（沒有拍到即時畫面）"; return; }
-  poll 20 0.25 row1_has 輸出中 || { fail "m3 重拍背景：存好後第一行沒回到輸出中" "第一行=$(row1)"; return; }
+  poll 60 0.25 bg_changed || { fail "m3 重拍背景：倒數完 15 秒內背景檔沒換（mtime／內容都沒變）" "倒數 $seen，$M3_WATCH"; return; }
+  is_live "$M3_WATCH" 2>/dev/null || { fail "m3 重拍背景：背景檔換了但仍是背景板綠色或讀不到（沒有拍到即時畫面）"; return; }
+  wait_row1 輸出中 5 && row1_has 輸出中 || { fail "m3 重拍背景：存好後第一行沒回到輸出中" "第一行=$(row1)"; return; }
   # 新背景生效：消失 → 讀回應該長得像新背景、不像原來的綠色板
   local base ok=0
   base=$(state_count gone)
   menu_click 消失 || { fail "m3 重拍背景：點不到「消失」" "$(cat "$TMP/menu.err")"; return; }
   wait_count gone $base 10 && ok=1
   ((ok)) || { fail "m3 重拍背景：消失沒有發生" "最後狀態=$(last_state)"; return; }
-  sleep 1   # 讓動畫結束、畫面穩定
-  grab "$TMP/m3.jpg" || { fail "m3 重拍背景：讀不到虛擬鏡頭"; return; }
+  poll 20 0.5 m3_settled   # 等畫面穩定成新背景；逾時就拿最後一張去比，下面的判斷會給出數字
+  [[ -s $TMP/m3.jpg ]] || { fail "m3 重拍背景：讀不到虛擬鏡頭"; return; }
   local d_new d_plate
   d_new=$(mean_diff "$TMP/m3.jpg" "$BG"); d_plate=$(mean_diff "$TMP/m3.jpg" "$TMP/plate.png")
   # 與新背景的差要小、且比與舊綠色板的差小很多
   base=$(state_count live)
   menu_click 出現 && wait_count live $base 10   # 還原成出現狀態，後面的案例從 live 開始
   if (( d_new < 30 )) && (( d_new * 2 < d_plate )); then
-    pass "m3 重拍背景：倒數 ${seen[*]}、背景檔換成真畫面（不再是背景板）、消失後讀回 ≈ 新背景（與新背景差 $d_new、與舊背景板差 $d_plate）"
+    pass "m3 重拍背景：倒數 $seen、背景檔換成真畫面（不再是背景板）、消失後讀回 ≈ 新背景（與新背景差 $d_new、與舊背景板差 $d_plate）"
   else
     fail "m3 重拍背景：消失後讀回不像新背景" "與新背景差 $d_new、與舊背景板差 $d_plate"
   fi
@@ -310,7 +212,7 @@ case_m4() {
 case_m5() {
   local cams cam pid0 pid1 pid2 cmd ok=0 auto="自動（MacBook → iPhone）" runs t0 d1 out
   # 列不出來（AX 出錯、子選單壞掉）是 FAIL，不是 SKIP：只有清單讀到了、有「自動」、但沒有實體鏡頭才略過
-  out=$(osascript "$TMP/menu_cameras.applescript" 2>"$TMP/menu.err") || { menu_cancel; fail "m5 鏡頭：讀不到「鏡頭」子選單" "$(cat "$TMP/menu.err")"; return; }
+  out=$(menu_cameras) || { menu_cancel; fail "m5 鏡頭：讀不到「鏡頭」子選單" "$(cat "$TMP/menu.err")"; return; }
   cams=("${(@f)out}")
   (( ${cams[(Ie)$auto]} )) || { fail "m5 鏡頭：「鏡頭」子選單沒有「$auto」" "項目：${(j:、:)cams}"; return; }
   cam=${${cams:#"$auto"}[1]}   # 第一個「自動」以外的鏡頭
@@ -321,7 +223,7 @@ case_m5() {
   poll 120 0.25 engine_changed_from "$pid0"
   pid1=$(engine_pid); cmd=$(engine_cmd "$pid1")
   [[ -n $pid1 && $pid1 != $pid0 && $cmd == *"--camera-name $cam"* && "$(default_of cameraName)" == "$cam" ]] \
-    && wait_phase_above running $runs 60 && poll 20 0.25 row1_has 輸出中 && ok=1
+    && wait_phase_above running $runs 60 && wait_row1 輸出中 5 && row1_has 輸出中 && ok=1
   d1=$((EPOCHREALTIME - t0))
   ((ok)) || { fail "m5 鏡頭 ▸ $cam：引擎沒有帶 --camera-name 重啟" "pid $pid0→$pid1 命令列=$cmd defaults=$(default_of cameraName) running 次數 $runs→$(phase_count running) 第一行=$(row1)"; return; }
   t0=$EPOCHREALTIME
@@ -330,7 +232,7 @@ case_m5() {
   pid2=$(engine_pid); cmd=$(engine_cmd "$pid2")
   ok=0; runs=$((runs + 1))
   [[ -n $pid2 && $pid2 != $pid1 && $cmd != *"--camera-name"* && -z "$(default_of cameraName)" ]] \
-    && wait_phase_above running $runs 60 && poll 20 0.25 row1_has 輸出中 && ok=1
+    && wait_phase_above running $runs 60 && wait_row1 輸出中 5 && row1_has 輸出中 && ok=1
   ((ok)) && pass "m5 鏡頭：選「$cam」→ 引擎重啟（pid $pid0→$pid1）命令列帶 --camera-name；選「自動」→ 再重啟（→$pid2）不帶 --camera-name；每次都回到輸出中（重啟到輸出中約 $(printf %.0f $d1) 秒／$(printf %.0f $((EPOCHREALTIME - t0))) 秒）" \
          || fail "m5 鏡頭 ▸ 自動：引擎沒有不帶 --camera-name 重啟" "pid $pid1→$pid2 命令列=$cmd defaults=$(default_of cameraName) running 次數 $runs→$(phase_count running) 第一行=$(row1)"
 }
@@ -341,19 +243,19 @@ case_m6() {
   screen_locked && locked=1
   ep=$(engine_pid)
   [[ -n $ep ]] || { fail "m6 顯示預覽：找不到引擎"; return; }
-  ((locked)) || { osascript -e 'tell application "Finder" to activate' >/dev/null 2>&1; poll 20 0.1 finder_front || echo "NOTE m6：Finder 沒能成為最前面（使用者可能在操作別的程式），只檢查預覽視窗沒有讓前景變成外殼／引擎"; }
+  ((locked)) || { finder_to_front || echo "NOTE m6：Finder 沒能成為最前面（使用者可能在操作別的程式），只檢查預覽視窗沒有讓前景變成外殼／引擎"; }
   preview_win_gone $ep || { fail "m6 顯示預覽：還沒打開就已經有預覽視窗"; return; }
   menu_click 顯示預覽 || { fail "m6 顯示預覽：點不到「顯示預覽」" "$(cat "$TMP/menu.err")"; return; }
   waitlog "^EVENT preview 1" "$STATUS" 40 && poll 40 0.25 preview_win_up $ep \
     && [[ "$(menu_mark 顯示預覽)" == "✓" && "$(default_of preview)" == true ]] && ok=1
   ((ok)) || { fail "m6 顯示預覽（開）" "引擎確認=$(command grep -c '^EVENT preview 1' "$STATUS") 視窗數=$(preview_windows $ep) 勾選=$(menu_mark 顯示預覽) defaults=$(default_of preview)"; return; }
-  if ((locked)); then
-  else
+  if ! ((locked)); then
+    # 先等 1 秒再看前景：搶焦點是預覽視窗出現「之後」才可能發生的事，沒有可輪詢的條件（否則一開始就看會永遠通過）
     sleep 1
     # 「搶走焦點」＝前景變成 瞬間移動 外殼或它的引擎；前景是別的程式（例如使用者剛好點了 Slack）不算
     # front_is_ours：0 是我們的、1 不是、2 查不到前景——查不到不能當成「沒搶走」，當 FAIL
     front_is_ours; fo=$?
-    ((fo == 2)) && { fail "m6 顯示預覽：查不到最前面的程式（System Events 沒回 pid），無法判斷預覽視窗有沒有搶走前景"; return; }
+    ((fo == 2)) && { fail "m6 顯示預覽：查不到最前面的程式（lsappinfo 沒回 pid），無法判斷預覽視窗有沒有搶走前景"; return; }
     ((fo == 0)) && { fail "m6 顯示預覽：預覽視窗搶走了前景" "前景=$(front_app)"; return; }
     m6_front_note="；前景是 $(front_app)（不是外殼或引擎）"
   fi
@@ -400,18 +302,18 @@ case_m7() {
 # ---------- m8 ----------
 case_m8() {
   scripts/quit_app.sh "$BUNDLE_ID" "$APP_BIN" >"$TMP/quit.out" 2>&1 || { fail "m8 待命啟動：前一個實例沒結束" "$(tail -2 "$TMP/quit.out")"; return; }
-  poll 40 0.2 no_app && poll 40 0.2 no_engine && poll 40 0.2 lock_free || { fail "m8 待命啟動：前一個實例沒收乾淨"; return; }
+  wait_all_gone || { fail "m8 待命啟動：前一個實例沒收乾淨"; return; }
   launch_app m8 --login
   poll 120 0.25 has_app && poll 120 0.25 menubar_ready || { fail "m8 待命啟動：App 沒起來"; return; }
-  sleep 6
+  sleep 6   # 負面檢查（6 秒內都不該自己開始輸出），沒有可輪詢的條件，只能等
   # 下面的點擊用行程名稱找 App：自己開的實例必須還在，才不會點到別的同名 App
   has_app || { fail "m8 待命啟動：App 啟動後又自己結束了" "$(tail -3 "$STATUS" | tr '\n' ';')"; return; }
   local ok=0
   no_engine && lock_free && row1_has 待命 && menu_has 開始 && ok=1
-  ((ok)) || { fail "m8 --login 啟動後 6 秒：不是待命" "引擎=$(engine_pids | tr '\n' ' ') 鎖=$(vcam_locked && echo 持有 || echo 空閒) 第一行=$(row1)"; return; }
+  ((ok)) || { fail "m8 --login 啟動後 6 秒：不是待命" "引擎=$(engine_pids | tr '\n' ' ') 鎖=$(lock_state) 第一行=$(row1)"; return; }
   menu_click 開始 || { fail "m8 待命啟動：點不到「開始」" "$(cat "$TMP/menu.err")"; return; }
   ok=0
-  wait_phase_above running 0 30 && has_engine && poll 20 0.25 row1_has 輸出中 && ok=1
+  wait_phase_above running 0 30 && has_engine && wait_row1 輸出中 5 && row1_has 輸出中 && ok=1
   ((ok)) && pass "m8 --login 待命啟動：6 秒後沒有引擎、虛擬鏡頭鎖空閒、第一行「待命中」；選單「開始」→ 引擎起來、輸出中" \
          || fail "m8 待命啟動：按開始後沒有輸出中" "第一行=$(row1) 引擎=$(engine_pid)"
 }
@@ -421,9 +323,9 @@ case_m9() {
   has_app || { fail "m9 結束：沒有本測試開的 App 可結束（不去點別的同名 App 的「結束」）"; return; }
   menu_click 結束 || { fail "m9 結束：點不到「結束」" "$(cat "$TMP/menu.err")"; return; }
   local ok=0 t0=$EPOCHREALTIME
-  poll 40 0.2 no_app && poll 40 0.2 no_engine && poll 40 0.2 lock_free && ok=1
+  wait_all_gone && ok=1
   ((ok)) && pass "m9 選單「結束」：App 與包內引擎都消失、虛擬鏡頭鎖釋放（約 $(printf %.1f $(( EPOCHREALTIME - t0 )))s）" \
-         || fail "m9 選單「結束」" "App=$(app_pids | tr '\n' ' ') 引擎=$(engine_pids | tr '\n' ' ') 鎖=$(vcam_locked && echo 持有 || echo 空閒)"
+         || fail "m9 選單「結束」" "App=$(app_pids | tr '\n' ' ') 引擎=$(engine_pids | tr '\n' ' ') 鎖=$(lock_state)"
 }
 
 # m1～m7 共用同一個 App 實例（照順序：每個案例接著上一個的狀態），m8 重開一個待命實例，m9 結束它。

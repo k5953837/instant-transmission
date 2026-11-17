@@ -266,7 +266,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// （放不下的話 macOS 會把選單縮成要捲動的樣子，最下面的「結束」就看不到）。
     private func menuOrigin() -> NSPoint {
         var p = NSEvent.mouseLocation
-        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(p, $0.frame, false) }) ?? NSScreen.main else { return p }
+        guard let screen = NSScreen.underCursor else { return p }
         let vis = screen.visibleFrame
         let size = menu.size
         if p.y - size.height < vis.minY { p.y = min(vis.maxY, vis.minY + size.height) }
@@ -806,6 +806,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 第一行狀態
         let (text, color) = statusDescription()
         statusLine.title = text  // 給輔助使用（AX）讀；畫面由 statusView 負責
+        TestHooks.log("EVENT row1 \(text)")  // 測試用：等第一行文字變化不必輪詢 AX
         statusView.set(text: text, dotImage: Self.dot(color))
 
         // 提示行：需要拍背景、背景沒存成功、或錯誤的下一步
