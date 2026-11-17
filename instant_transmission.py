@@ -608,14 +608,40 @@ def _load_bg(path, w, h):
     return None if img is None else cv2.resize(img, (w, h))
 
 
+PREVIEW_CLOSE_PUMP_S = 1.0  # destroyWindow 之後要持續「泵」事件迴圈的秒數（實測視窗約 0.3 秒內消失）
+
+
 def _close_preview():
-    """真的把預覽視窗關掉：destroyWindow 之後要讓事件迴圈多跑幾輪，視窗才會在畫面上消失。"""
+    """關預覽視窗：先 destroyWindow。macOS 的視窗是非同步（淡出動畫）移除的，要靠事件迴圈跑「一段時間」才會真的消失
+    （實測要約 0.3 秒；只在關掉當下連呼叫幾次 waitKey(1) 只有幾毫秒，之後 show=False 就沒人再泵事件，視窗會永遠留著）。
+    所以這裡不阻塞：呼叫端記下 PREVIEW_CLOSE_PUMP_S 秒的期限，主迴圈每圈 waitKey(1) 直到期限（才不會卡住虛擬鏡頭輸出）。"""
     try:
         cv2.destroyWindow(PREVIEW_WIN)
     except cv2.error:
         pass
-    for _ in range(5):
-        cv2.waitKey(1)
+    cv2.waitKey(1)
+
+
+def _make_accessory():
+    """控制模式：把引擎行程改成 accessory（不進 Dock、不搶選單列、不啟用成前景程式）。
+    OpenCV 第一次開視窗時會把行程設成 Regular（Dock 出現 Python 圖示，關掉視窗後也還在），所以要在第一次 imshow 之後再改。
+    用 ctypes 直接呼叫 NSApplication，不加 pyobjc 依賴；任何失敗都只是保留原行為。"""
+    try:
+        import ctypes
+        objc = ctypes.CDLL("/usr/lib/libobjc.dylib")
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.objc_getClass.argtypes = [ctypes.c_char_p]
+        objc.sel_registerName.restype = ctypes.c_void_p
+        objc.sel_registerName.argtypes = [ctypes.c_char_p]
+        send = objc.objc_msgSend
+        send.restype = ctypes.c_void_p
+        send.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        app = send(objc.objc_getClass(b"NSApplication"), objc.sel_registerName(b"sharedApplication"))
+        send.restype = ctypes.c_bool
+        send.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long]
+        send(app, objc.sel_registerName(b"setActivationPolicy:"), 1)  # NSApplicationActivationPolicyAccessory
+    except Exception as e:  # noqa: BLE001
+        print("⚠️ 無法把引擎設成 accessory：", e)
 
 
 def run_engine(args, ctl: Control | None, remote_toggle) -> None:
@@ -669,6 +695,8 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
         n = 0
         progress = 0.0
         rebg = None  # 控制模式的非阻塞重拍：{"t0", "n", "frames"}
+        accessory_set = False  # 控制模式第一次 imshow 之後才能改成 accessory（見 _make_accessory）
+        preview_closing = 0.0  # 關預覽後要持續泵事件迴圈到這個時間點（見 _close_preview）
         pending: list = []  # 預覽視窗按鍵轉成的指令（控制模式），下一輪迴圈處理
         last_state = None
         last_ok = time.time()
@@ -698,6 +726,8 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
                     last_alive = now
                     if not out.alive():
                         raise VcamFailed("虛擬鏡頭子程序意外結束")
+                if now < preview_closing:
+                    cv2.waitKey(1)  # 讓 macOS 把已 destroy 的預覽視窗真的移除
                 pending += ctl.drain()
                 for c in pending:
                     if c[0] == "toggle":
@@ -718,6 +748,7 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
                         else:
                             show = False
                             _close_preview()
+                            preview_closing = now + PREVIEW_CLOSE_PUMP_S
                         ctl.emit("preview", on=c[1])
                     elif c[0] == "fx":
                         args.fx = c[1]
@@ -841,6 +872,9 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
                     cv2.rectangle(view, (0, H - 8), (int(W * progress), H), (0, 200, 255), -1)
                 cv2.imshow(PREVIEW_WIN, view)
                 key = cv2.waitKey(1) & 0xFF
+                if ctl and not accessory_set:
+                    accessory_set = True
+                    _make_accessory()
                 if key == ord("q") and not ctl:
                     break
                 if key == ord("d"):
