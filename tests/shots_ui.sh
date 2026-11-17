@@ -146,6 +146,7 @@ preview_advanced() { frames_advanced $PV_BASE; }
 
 quit_it() { exec 9>&-; scripts/quit_app.sh "$BUNDLE_ID" "$APP_BIN" >/dev/null 2>&1; wait_all_gone; }
 wait_run() { waitlog "^PHASE running" "$STATUS" 120; }
+hud_after_error() { awk '/^PHASE error/ {e = 1} e && /^EVENT hud/ {f = 1} END {exit !f}' "$STATUS"; }   # 錯誤 HUD 已顯示（PHASE error 之後才記的 EVENT hud）
 
 CRASH_PY=$(command -v python3)
 cat > "$TMP/crash.py" <<'PYEOF'
@@ -221,8 +222,9 @@ run_mode() {
   else echo "  引導第 2 步沒出現：$(command grep -E 'onboarding' "$STATUS" | tail -3 | tr '\n' ';')"; fi
   quit_it
   # 引擎崩潰：假引擎（python）送 ready、state live 之後 exit 1（沒有 error／bye 事件）
+  # 要等「PHASE error 之後」的 EVENT hud：ready 時已經記過一筆執行中的 HUD，只 grep '^EVENT hud' 會立刻成立，截到換 panel 前的舊 HUD（或已 orderOut 的視窗 ID）
   ENGINE=$CRASH_PY launch crash "$TMP/data-bg" "-u $TMP/crash.py" $look || { echo "App 沒起來"; return; }
-  if waitlog '^PHASE error' "$STATUS" 120 && waitlog '^EVENT hud' "$STATUS" 20; then shot_hud crash; shot_menu crash; shot_item crash
+  if waitlog '^PHASE error' "$STATUS" 120 && poll 20 0.25 hud_after_error; then shot_hud crash; shot_menu crash; shot_item crash
   else echo "  crash 沒起來：$(tail -3 "$STATUS" | tr '\n' ';')"; fi
   quit_it
   # 待命
