@@ -114,7 +114,12 @@ engine --control --data-dir <DIR> [--camera-name <名稱片段>] [--fx manga|gok
   3. `s2 = seq`；**`s2 == s1` 才有效**。`s2 != s1` 表示寫入端可能已經繞回來蓋掉這一槽 → **撕裂，丟掉這份重讀**（連續失敗多次就放棄這一輪，下個計時器再來）。
   - 檢查用「嚴格相等」而不是「差 ≤ 1」：寫入端在發佈第 `s+1` 幀後就可能開始寫第 `s+2` 幀（正是槽 `s & 1`）。
   - 以 `seq` 增加與否判斷有沒有新畫面；`seq` 好幾秒沒變（`preview off` 後、或鏡頭沒畫面）就沿用上一張。
-- 記憶體順序：讀取端每次都要真的從映射重讀 `seq`（不要讓編譯器快取成暫存器；Swift 可用 `UnsafeMutablePointer<UInt64>` 的 volatile 式讀取，或 C 輔助函式搭配 `memory_order_acquire`）。引擎端（Python）是在像素寫完之後才對 `seq` 做一次對齊的 8 bytes 寫入，Python 沒辦法下 release barrier，所以不靠順序保證正確性，靠第 3 步的再驗證：最壞情況只是丟掉一幀。
+- 記憶體順序（Swift 讀取端的具體做法）：
+  1. 用 `UnsafeRawPointer.load(fromByteOffset: 32, as: UInt64.self)` 讀 `seq`（偏移 32、8 bytes 對齊，一般載入即可；讀的是映射上的記憶體，每次呼叫都會重讀）。`seq == 0` → 還沒有幀，結束這一輪。
+  2. 複製槽 `seq & 1` 的中繼資料與像素到自己的緩衝（像素用 `memcpy`）。
+  3. 呼叫 `atomicMemoryFence(ordering: .acquiring)`（`import Synchronization`，macOS 15+、macOS 26 的純 `swiftc` 直接可用，不需 swift-atomics 也不需 C shim；備案是 C 輔助函式裡的 `atomic_thread_fence(memory_order_acquire)`）。它的作用是讓第 2 步的讀取不會被排到第 4 步的重讀之後。
+  4. 重讀 `seq`：與第 1 步相等 → 接受這一幀；不相等 → 丟掉（或重試，見上面的讀取端流程）。
+  - Python 寫入端是 best-effort：它在像素寫完之後才對 `seq` 做一次對齊的 8 bytes 寫入，但 Python 下不了 release barrier，所以**不靠順序保證正確性**，靠的是上述的 `seq` 前後再驗證。極少數情況下仍可能讀到壞的一幀（例如寫入端的 `seq` 被看見得比像素早），那只是畫面上偶發的瑕疵，下一幀就會蓋掉，外殼不必特別處理。
 
 ### 建 CGImage
 

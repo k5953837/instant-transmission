@@ -15,14 +15,15 @@
 | `mark-simple.svg` | 簡化版（≤64 px）：粗黑框、10 條粗集中線、人像放大且實心、白縫加寬、拿掉 SFX。16／32 px 靠它才看得清 |
 | `mark-512.png`、`mark-1024.png` | 完整版匯出，README 引用 |
 | `menubar/*.svg｜*.pdf｜*.png｜@2x.png` | 選單列 template 字形（見下） |
-| `preview/` | 預覽圖：`sheet-app-icon.png`（16～512 共 6 個尺寸、淺／深底）、`icon-<px>.png`、`menubar-glyphs.png` |
+| `preview/` | 預覽圖（`.gitignore` 排除、不入版控，跑 `export.sh` 產生）：`sheet-app-icon.png`（16～512 共 6 個尺寸、淺／深底）、`icon-<px>.png`、`menubar-glyphs.png` |
 | `build_logo.py` | 產生 SVG（把集中線的隨機抖動固定住）。改了它要重跑：`.venv/bin/python assets/logo/build_logo.py` |
-| `export.sh`、`render.swift` | 由 SVG 匯出 PNG／PDF／預覽圖，只做渲染、不開 GUI |
+| `render.swift` | 唯一的渲染工具：子命令 `png`／`pdf`／`sheet`／`appicon`／`icns`（`build_shell.sh` 用 `icns`，`export.sh` 用其餘），只做渲染、不開 GUI |
+| `export.sh` | 呼叫 `render.swift` 匯出 README 用 PNG、選單列 PDF／PNG、預覽圖 |
 
 ## App 圖示怎麼產生
-`app/build_shell.sh` → `app/make_icon.swift` 在**建置時**直接讀 `mark.svg`／`mark-simple.svg`，用 `NSImage`（CoreSVG）渲染成各尺寸再交給 `iconutil`。
+`app/build_shell.sh` → `assets/logo/render.swift icns` 在**建置時**直接讀 `mark.svg`／`mark-simple.svg`，用 `NSImage`（CoreSVG）渲染成各尺寸再交給 `iconutil`。
 沒有另外用 CoreGraphics 重畫一份，所以不會有「SVG 與程式碼兩份幾何」不同步的問題。
-`build/AppIcon.icns` 只有在不存在、或 `make_icon.swift`／兩個 SVG 比它新時才重做。
+`build/AppIcon.icns` 只有在不存在、或 `render.swift`／兩個 SVG 比它新時才重做。
 CoreSVG 只吃得下基本語法（polygon／path／circle／rect／clipPath），母版刻意不用 CSS、filter、paint-order。
 
 ## 選單列字形（template）

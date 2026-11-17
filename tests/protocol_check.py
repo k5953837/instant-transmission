@@ -46,7 +46,8 @@ PV_STATE_NAMES = {0: "live", 1: "charging", 2: "vanishing", 3: "gone", 4: "retur
 
 
 class PreviewReader:
-    """預覽共享檔的讀取端（唯讀映射）。read() 回傳一幀完整不撕裂的資料，或 None（還沒有幀／連續撕裂）。"""
+    """預覽共享檔的讀取端（唯讀映射）。read() 回傳一幀完整不撕裂的資料，或 None（還沒有幀／連續撕裂）。
+    meta_only=True 只讀中繼資料、不複製像素（輪詢狀態碼用，省掉每次 ~900 KB 的拷貝）；seq 前後再驗證的流程不變。"""
 
     def __init__(self, path: str):
         self.f = open(path, "rb")
@@ -59,17 +60,29 @@ class PreviewReader:
     def seq(self) -> int:
         return struct.unpack_from("<Q", self.mm, 32)[0]
 
-    def read(self):
+    def read(self, meta_only: bool = False):
         for _ in range(5):  # seq 在複製前後不一致＝寫入端繞回來蓋到這一槽，重讀
             s1 = self.seq()
             if s1 == 0:
                 return None
             off = self.header_size + (s1 & 1) * self.slot_size
             state, progress, countdown, _r, ts = struct.unpack_from("<IfIIQ", self.mm, off)
-            pix = self.mm[off + PV_SLOT_HEADER : off + PV_SLOT_HEADER + self.stride * self.h]
+            pix = None if meta_only else self.mm[off + PV_SLOT_HEADER : off + PV_SLOT_HEADER + self.stride * self.h]
             if self.seq() == s1:
                 return {"seq": s1, "state": state, "progress": progress, "countdown": countdown, "ts": ts, "pixels": pix}
         return None
+
+    def wait_settled(self, quiet: float = 0.3, timeout: float = 2.0) -> bool:
+        """輪詢到 seq 連續 quiet 秒沒有變動（寫入端已停）就回 True；timeout 內一直在增加回 False。"""
+        last, t_change, end = self.seq(), time.time(), time.time() + timeout
+        while time.time() < end:
+            time.sleep(0.05)
+            cur = self.seq()
+            if cur != last:
+                last, t_change = cur, time.time()
+            elif time.time() - t_change >= quiet:
+                return True
+        return False
 
     def close(self):
         self.mm.close()
@@ -85,7 +98,7 @@ class StateSampler(threading.Thread):
 
     def run(self):
         while not self.stop.is_set():
-            fr = self.rd.read()
+            fr = self.rd.read(meta_only=True)
             if fr:
                 self.states.add(fr["state"])
                 if fr["state"] == 5:
@@ -209,20 +222,21 @@ def check_preview_on(ev: dict):
         time.sleep(0.05)
     s0, t0 = rd.seq(), time.time()
     check("第一幀在 8 秒內發佈（seq ≥ 1）", s0 >= 1, f"seq={s0}")
-    frames = []
+    last, n_frames, all_full, all_valid = None, 0, True, True  # 只留最後一幀與計數，不累積整秒的像素
     while time.time() - t0 < 1.0:
         fr = rd.read()
         if fr:
-            frames.append(fr)
+            last, n_frames = fr, n_frames + 1
+            all_full &= len(fr["pixels"]) == rd.stride * rd.h
+            all_valid &= fr["state"] in PV_STATE_NAMES and 0.0 <= fr["progress"] <= 1.0
         time.sleep(0.02)
     s1 = rd.seq()
     check("約 1 秒內 seq 增加 5～25 幀（節流在 ~15–20 fps）", 5 <= s1 - s0 <= 25, f"{s0} → {s1}")
-    check("讀到完整幀（不撕裂）", bool(frames) and all(len(f["pixels"]) == rd.stride * rd.h for f in frames))
-    pix = frames[-1]["pixels"] if frames else b""
+    check("讀到完整幀（不撕裂）", n_frames > 0 and all_full)
+    pix = last["pixels"] if last else b""
     check("畫面不是單色", len(set(pix[::4099])) > 3, f"取樣不同值 {len(set(pix[::4099]))}")
     check("alpha 一律 255", bool(pix) and pix[3::4].count(255) == len(pix) // 4)
-    check("狀態碼在 0..5、progress 在 0..1",
-          bool(frames) and all(f["state"] in PV_STATE_NAMES and 0.0 <= f["progress"] <= 1.0 for f in frames))
+    check("狀態碼在 0..5、progress 在 0..1", n_frames > 0 and all_valid)
     return rd
 
 
@@ -351,10 +365,9 @@ def _run(args, eng: Engine) -> None:
     check("preview off → preview on=false", e is not None)
     if rd is not None:
         check("preview off 後預覽檔已刪除", not os.path.exists(rd_path), rd_path)
-        time.sleep(0.4)  # 讓寫入端停穩（讀取端的映射在檔案被刪後仍有效，seq 凍結）
+        # 讀取端的映射在檔案被刪後仍有效，seq 應凍結：輪詢到連續 0.3 秒沒變動（15 fps 的話至少會漏看 4 幀）
         s0 = rd.seq()
-        time.sleep(1.0)
-        check("preview off 後 seq 不再增加", rd.seq() == s0, f"{s0} → {rd.seq()}")
+        check("preview off 後 seq 不再增加", rd.wait_settled(0.3, 2.0), f"{s0} → {rd.seq()}")
         rd.close()
     m = eng.mark()
     eng.send("preview on")
@@ -363,7 +376,9 @@ def _run(args, eng: Engine) -> None:
     pv_path = e.get("path") if e else None
     if pv_path and os.path.isfile(pv_path):
         rd2 = PreviewReader(pv_path)
-        time.sleep(1.0)
+        end = time.time() + 5
+        while rd2.seq() < 3 and time.time() < end:
+            time.sleep(0.05)
         ok2 = rd2.seq() >= 3
         rd2.close()
     check("preview 再開 → 新的檔案 seq 又開始增加", ok2)

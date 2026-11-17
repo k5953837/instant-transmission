@@ -19,10 +19,9 @@ for s in standby live gone error; do
   "$R" png "$L/menubar/$s.svg" "$L/menubar/$s@2x.png" 36
 done
 
-# 預覽：app 圖示各尺寸（≤64 用簡化版，與 make_icon.swift 同規則），各自在淺／深底
+# 預覽：app 圖示各尺寸（appicon 與 build_shell.sh 的 icns 走同一條渲染路徑與同一個 ≤64 分流規則）
 for px in 16 32 64 128 256 512 1024; do
-  svg="$L/mark.svg"; [[ $px -le 64 ]] && svg="$L/mark-simple.svg"
-  "$R" png "$svg" "$L/preview/icon-$px.png" "$px"
+  "$R" appicon "$px" "$L/preview/icon-$px.png" "$L"
 done
 "$R" sheet "$L/preview/menubar-glyphs.png" \
   "$L/menubar/standby.svg:standby" "$L/menubar/live.svg:live" "$L/menubar/gone.svg:gone" "$L/menubar/error.svg:error"

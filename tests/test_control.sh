@@ -43,12 +43,15 @@ if waitlog '"ready"' $TMP/ev.log 240; then
   echo "preview on" >&3
   if waitlog '"on": true' $TMP/ev.log 80 && poll 40 0.25 test -s $D4/preview.bin; then
     pass "preview on → 資料夾出現 preview.bin"
-    if build_winlist $TMP/winlist; then
+    WINLIST=$TMP/winlist
+    if build_winlist "$WINLIST"; then
       sleep 1   # OpenCV 舊行為是第一幀 imshow 後才冒出視窗；多等一下才不會漏看
-      NW=$($TMP/winlist $E | wc -l | tr -d ' ')
+      NW=$(app_wins $E | wc -l | tr -d ' ')
       [[ $NW -eq 0 ]] && pass "控制模式預覽開著：引擎行程沒有任何視窗" || fail "引擎行程有 $NW 個視窗（控制模式不得開 OpenCV 視窗）"
-    else fail "編不出 winlist（$(cat $TMP/winlist.err)），無法檢查引擎視窗"; fi
-    [[ "$(app_type $E)" != Foreground ]] && pass "控制模式預覽開著：引擎不是一般 App（沒有 Dock 圖示）" || fail "引擎被 LaunchServices 當成一般 App（Dock 會出現圖示）"
+    else fail "編不出 winlist（$(cat $WINLIST.err)），無法檢查引擎視窗"; fi
+    # 不用 no_dock_icon／poll：控制模式的引擎是純 Python 子程序、從頭到尾不跑 NSApplication，LaunchServices 一直查不到它（類型為空，實測 lsappinfo 回 NULL）。
+    # 有 Dock 圖示的唯一路徑是被登記成 Foreground（OpenCV imshow 會觸發），所以這裡要擋的是「類型＝Foreground」；上面已等過 1 秒讓舊行為有時間發生。
+    [[ "$(app_type $E)" != Foreground ]] && pass "控制模式預覽開著：引擎不是一般 App（沒有 Dock 圖示）" || fail "引擎被 LaunchServices 當成一般 App（Dock 會出現圖示）" "$(dock_report $E)"
   else fail "preview on 之後沒有 preview 事件或沒有 preview.bin"; fi
   echo toggle >&3
   if waitlog '"gone"' $TMP/ev.log 40; then

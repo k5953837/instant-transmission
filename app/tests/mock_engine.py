@@ -176,6 +176,7 @@ class Mock:
         return PV_STATE[self.state], 0.0, 0
 
     def set_preview(self, on):
+        """on／off 只決定一次，且只送出一個 preview 事件（建立失敗時先送 error）；重複 on 只回報同一個 path。"""
         if on and not self.preview_on:
             try:
                 if os.environ.get("MOCK_PREVIEW_FAIL"):
@@ -185,12 +186,10 @@ class Mock:
                 self.preview_on = True
             except OSError:
                 emit("error", code="preview_failed", msg="預覽畫面建立失敗")
-                emit("preview", on=False)
-                return
         elif not on and self.preview_on:
             self.feed.close()  # 先停止寫入並刪檔，再回報 on=false
             self.preview_on = False
-        if on:
+        if self.preview_on:
             emit("preview", on=True, path=self.feed.path, w=PV_W, h=PV_H, format="BGRA")
         else:
             emit("preview", on=False)

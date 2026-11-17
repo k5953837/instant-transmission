@@ -3,7 +3,7 @@
 
 用法：.venv/bin/python assets/logo/build_logo.py
 輸出（都在本資料夾）：mark.svg、mark-simple.svg、menubar/*.svg
-- SVG 是母版；app 圖示在建置時由 app/make_icon.swift 直接讀 SVG 渲染（CoreSVG），不會再重畫一份。
+- SVG 是母版；app 圖示在建置時由 assets/logo/render.swift（icns）直接讀 SVG 渲染（CoreSVG），不會再重畫一份。
 - 這支腳本只是「把集中線的隨機抖動固定下來」的產生器：改 SEED／參數後重跑，SVG 才會變。
 - 只用到 CoreSVG 吃得下的語法：polygon／path／rect／circle／clipPath，不用 CSS、filter、paint-order。
 - SFX 的字形輪廓從系統的 Hiragino Sans W9 取出轉成 path，所以 SVG 不依賴字型。
@@ -185,10 +185,17 @@ def menubar():
     }
 
 
+def write_if_changed(path: Path, text: str) -> None:
+    """內容沒變就不重寫，避免無謂地更新 mtime（build_shell.sh 以 SVG 的 mtime 判斷 icns 要不要重做）。"""
+    if path.exists() and path.read_text(encoding="utf-8") == text:
+        return
+    path.write_text(text, encoding="utf-8")
+
+
 if __name__ == "__main__":
-    (HERE / "mark.svg").write_text(mark(simple=False), encoding="utf-8")
-    (HERE / "mark-simple.svg").write_text(mark(simple=True), encoding="utf-8")
+    write_if_changed(HERE / "mark.svg", mark(simple=False))
+    write_if_changed(HERE / "mark-simple.svg", mark(simple=True))
     (HERE / "menubar").mkdir(exist_ok=True)
     for k, v in menubar().items():
-        (HERE / "menubar" / f"{k}.svg").write_text(v, encoding="utf-8")
+        write_if_changed(HERE / "menubar" / f"{k}.svg", v)
     print("OK")

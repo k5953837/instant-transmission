@@ -776,6 +776,20 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
         def charging():  # 集氣中：撐住手勢、身體發光（合成與 state 事件共用同一個判斷）
             return progress > 0.05 and args.fx != "classic" and rebg is None
 
+        def _emit_preview():  # 預覽開關的唯一回報點：on／off 由 feed 狀態決定，一次指令只會送出一個 preview 事件
+            if feed is not None:
+                ctl.emit("preview", on=True, path=feed.path, w=feed.w, h=feed.h, format="BGRA")
+            else:
+                ctl.emit("preview", on=False)
+
+        def _drop_preview(msg):  # 預覽建立／寫入失敗：停掉預覽（輸出不受影響）、先送 error 再送 preview on=false
+            nonlocal feed
+            if feed is not None:
+                feed.close()
+                feed = None
+            ctl.error("preview_failed", msg)
+            _emit_preview()
+
         if isinstance(cap, FileCamera):  # 模型載入花的時間不要吃掉影片開頭
             cap.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
             cap.t0 = None
@@ -820,16 +834,12 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
                                 next_pv = 0.0
                             except Exception as e:  # noqa: BLE001 — 預覽建不起來不能讓引擎（會議輸出）跟著結束
                                 print("⚠️ 預覽共享檔建立失敗：", e)
-                                ctl.error("preview_failed", "預覽畫面建立失敗")
-                                ctl.emit("preview", on=False)
+                                _drop_preview("預覽畫面建立失敗")  # 已送出 error＋on=false，不再重複回報
                                 continue
                         elif not c[1] and feed is not None:
                             feed.close()  # 先停止寫入並刪檔，再回報 on=false
                             feed = None
-                        if c[1]:
-                            ctl.emit("preview", on=True, path=feed.path, w=feed.w, h=feed.h, format="BGRA")
-                        else:
-                            ctl.emit("preview", on=False)
+                        _emit_preview()  # 重複 on 也只是回報同一個 path
                     elif c[0] == "fx":
                         args.fx = c[1]
                         ctl.emit("fx", fx=c[1])
@@ -936,15 +946,15 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
                 if feed is not None and now >= next_pv:
                     # 累加式節流：30fps 的來源也能穩定落在 ~15fps；落後超過一個週期（剛開預覽、鏡頭卡頓）就從現在重新起算，不連寫兩幀補進度
                     next_pv = (next_pv if now - next_pv < 1.0 / PV_FPS else now) + 1.0 / PV_FPS
-                    cd = (5 - int(now - rebg["t0"])) if rebg is not None and now - rebg["t0"] < 5 else 0
+                    if rebg is not None:  # 重拍期間：狀態碼固定倒數，數字沿用上面已算好的 rebg["n"]（拍背景那段為 0）
+                        pv_state, cd = PV_COUNTDOWN, (rebg["n"] if now - rebg["t0"] < 5 else 0)
+                    else:
+                        pv_state, cd = PV_STATE[state], 0
                     try:
-                        feed.write(composed, PV_COUNTDOWN if rebg is not None else PV_STATE[state], progress, cd)
+                        feed.write(composed, pv_state, progress, cd)
                     except Exception as e:  # noqa: BLE001 — 預覽壞了不能讓會議的輸出跟著停
                         print("⚠️ 預覽寫入失敗，關閉預覽：", e)
-                        feed.close()
-                        feed = None
-                        ctl.error("preview_failed", "預覽畫面寫入失敗，已關閉預覽")
-                        ctl.emit("preview", on=False)
+                        _drop_preview("預覽畫面寫入失敗，已關閉預覽")
             if args.stats:
                 stat_n += 1
                 if now - stat_t >= 3:
@@ -956,9 +966,6 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
                 if debug:
                     d = det.st.debug
                     cv2.putText(view, f"{d} hold={progress:.2f} gone={gone}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
-                if rebg is not None:
-                    el = now - rebg["t0"]
-                    _draw_leave_frame(view, 5 - el if el < 5 else None)
                 if progress > 0 and anim is None:
                     cv2.rectangle(view, (0, H - 8), (int(W * progress), H), (0, 200, 255), -1)
                 cv2.imshow(PREVIEW_WIN, view)
