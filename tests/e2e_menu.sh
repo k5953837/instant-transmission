@@ -69,7 +69,6 @@ phase_count() { count_lines "^PHASE $1" "$STATUS"; }
 # wait_phase_above <階段> <大於這個數> <逾時秒>：狀態檔裡 PHASE <階段> 的累計行數超過 n
 phase_above() { (( $(phase_count "$1") > $2 )); }
 wait_phase_above() { poll $(( $3 * 4 )) 0.25 phase_above "$1" "$2"; }
-engine_pid() { pgrep -f -- "^$ENGINE_PATH --control" | head -1; }   # 主引擎（不含 multiprocessing 子程序）
 has_engine() { [[ -n "$(engine_pid)" ]]; }
 engine_cmd() { ps -o command= -p "$1" 2>/dev/null; }
 # engine_changed_from <舊 pid>：現在有主引擎、而且不是舊的那一個（給 poll 用：不能把 $(engine_pid) 直接寫在 poll 的參數裡，那只會算一次）
@@ -271,7 +270,7 @@ case_m6() {
     m6_front_note="；前景是 $(front_app)（不是外殼或引擎）"
   fi
   # 預覽視窗開著：外殼與引擎都不能在 Dock 出現圖示（外殼 LSUIElement＋.accessory；引擎不開視窗）
-  poll 20 0.25 no_dock_icon $ep && no_dock_icon $sp \
+  poll 20 0.25 no_dock_icon $sp && engine_no_dock_icon $ep \
     || { fail "m6 顯示預覽（開）：Dock 出現了圖示（Foreground＝有圖示）" "$(dock_report $sp $ep)"; return; }
   menu_click 顯示預覽 || { fail "m6 顯示預覽：點不到「顯示預覽」（關）" "$(cat "$TMP/menu.err")"; return; }
   ok=0
@@ -280,7 +279,7 @@ case_m6() {
   waitlog "^EVENT preview_window close" "$STATUS" 40 || { fail "m6 顯示預覽（關）：外殼沒有記錄視窗關閉（EVENT preview_window close）"; return; }
   if ! ((locked)) && ! poll 20 0.25 preview_win_gone $sp; then fail "m6 顯示預覽（關）：視窗還在" "視窗數=$(preview_windows $sp)"; return; fi
   # 預覽關掉之後也一樣：沒有 Dock 圖示、引擎沒有視窗
-  no_dock_icon $ep && no_dock_icon $sp || { fail "m6 顯示預覽（關）：Dock 出現了圖示" "$(dock_report $sp $ep)"; return; }
+  no_dock_icon $sp && engine_no_dock_icon $ep || { fail "m6 顯示預覽（關）：Dock 出現了圖示" "$(dock_report $sp $ep)"; return; }
   [[ "$(engine_window_count $ep)" == 0 ]] || { fail "m6 顯示預覽（關）：引擎擁有視窗" "$(app_wins $ep | tr '\n' ';')"; return; }
   pass "m6 顯示預覽：勾選 → 引擎確認 preview on、外殼（pid $sp）出現標題「瞬間移動 預覽」的視窗、畫面更新（seq $seqs）、引擎（pid $ep）擁有 0 個視窗、UserDefaults preview=true；取消 → 引擎確認 off、視窗消失、勾選取消、preview=false；開與關之後外殼與引擎都沒有 Dock 圖示（$(dock_report $sp $ep)）${m6_front_note}"
   # 鎖定時驗不到的兩項獨立成一行 SKIP（不算通過）：前景沒被外殼／引擎搶走、視窗真的在螢幕上與消失
@@ -302,7 +301,7 @@ case_m6b() {
     && [[ "$(default_of preview)" == false && "$(menu_mark 顯示預覽)" == "-" ]] && ok=1
   ((ok)) || { fail "m6b 預覽關閉鈕：關了之後視窗還在、或勾選／設定沒取消" "視窗數=$(preview_windows $sp) 勾選=$(menu_mark 顯示預覽) defaults=$(default_of preview)"; return; }
   poll 40 0.25 off_events_above $offs0 \
-    && no_dock_icon $sp && no_dock_icon $ep \
+    && no_dock_icon $sp && engine_no_dock_icon $ep \
     && pass "m6b 用視窗關閉鈕關預覽：視窗消失、勾選自動取消（preview=false）、引擎確認 preview off、沒有 Dock 圖示" \
     || fail "m6b 預覽關閉鈕：引擎沒有收到 preview off、或出現 Dock 圖示" "引擎確認 off 次數=$(count_lines '^EVENT preview 0' "$STATUS")（之前 $offs0） $(dock_report $sp $ep)"
 }

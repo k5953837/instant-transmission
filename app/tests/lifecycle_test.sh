@@ -47,7 +47,8 @@ engines() { pgrep -f -- "--tag $TAG" | wc -l | tr -d ' '; }
 phase() { grep '^PHASE ' "$STATUS" 2>/dev/null | tail -1 | awk '{print $2}'; }
 status_last() { grep '^PHASE ' "$STATUS" 2>/dev/null | tail -1; }
 history_has() { grep -q -- "$1" "$STATUS" 2>/dev/null; }
-count_lines() { grep -c -- "$1" "$2" 2>/dev/null || true; }
+# 檔案不存在時 grep -c 不印任何東西：一律補成 0（否則 `== 0` 比對會落空）
+count_lines() { local n; n=$(grep -c -- "$1" "$2" 2>/dev/null); echo "${n:-0}"; }
 waitlog() { # waitlog <pattern> <檔案> <次數>：每 0.25 秒看一次檔案有沒有符合的行
     local i
     for ((i = 0; i < $3; i++)); do

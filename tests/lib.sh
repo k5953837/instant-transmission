@@ -148,6 +148,8 @@ ENGINE_PATH=${ENGINE_PATH:-$APP/Contents/Resources/engine/engine}
 bundle_running() { [[ "$(osascript -e "application id \"$BUNDLE_ID\" is running" 2>/dev/null)" == true ]]; }
 app_pids() { bundle_pids "$APP_BIN"; }
 engine_pids() { bundle_pids "$ENGINE_PATH"; }
+# engine_pid：主引擎（控制模式；不含 multiprocessing 子程序）。e2e_menu／e2e_onboarding 共用——之前只定義在 e2e_menu.sh，e2e_onboarding.sh 呼叫時是空的
+engine_pid() { pgrep -f -- "^$ENGINE_PATH --control" | head -1; }
 has_app() { [[ -n "$(app_pids)" ]]; }
 no_app() { [[ -z "$(app_pids)" ]]; }
 no_engine() { [[ -z "$(engine_pids)" ]]; }
@@ -264,6 +266,9 @@ app_type() { lsappinfo info -only ApplicationType -app "$1" 2>/dev/null | comman
 # no_dock_icon <pid>：這個行程已被 LaunchServices 認得、而且不是一般（Foreground）App——也就是 Dock 不會有它的圖示。
 # 要求「認得」是為了不讓「查不到」被當成通過（引擎還沒被 LaunchServices 登記時 app_type 是空字串，所以呼叫端用 poll 等它）。控制模式的引擎不開 OpenCV 視窗，不會被設成 Foreground。
 no_dock_icon() { local t; t=$(app_type "$1"); [[ $t == UIElement || $t == BackgroundOnly ]]; }
+# engine_no_dock_icon <引擎 pid>：控制模式的引擎從不開視窗，所以不會向 LaunchServices 登記（app_type 是空字串、headless）。
+# 沒登記的行程不可能有 Dock 圖示，所以空字串算通過；只要被登記成 Foreground（有圖示）就不通過。外殼是登記過的 App，仍用嚴格的 no_dock_icon。
+engine_no_dock_icon() { local t; t=$(app_type "$1"); [[ $t != Foreground ]]; }
 # dock_report <pid>…：印出「pid=類型」給失敗訊息用
 dock_report() { local p; for p in "$@"; do printf 'pid %s=%s ' "$p" "$(app_type "$p")"; done; }
 
