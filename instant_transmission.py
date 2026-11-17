@@ -644,6 +644,17 @@ def _make_accessory():
         print("⚠️ 無法把引擎設成 accessory：", e)
 
 
+def _install_usr1(remote_toggle) -> None:
+    """外部觸發：kill -USR1 <pid> 等於按 v（方便測試，或綁快捷鍵）。
+
+    要重複呼叫（重新宣告）：MacBook 內建鏡頭開始出畫面約 1 秒後，macOS 系統的人像／反應特效（VFX 框架，
+    在 com.apple.cmio.portraitblur.pteffect_init 佇列上初始化）會對「整個行程」呼叫
+    sigaction(SIGUSR1/SIGUSR2, SIG_IGN)，把我們的處理常式蓋掉（Python 的 signal.getsignal 看不出來，
+    因為它回報的是 Python 這層記的值）。實測 SIGTERM／SIGHUP／SIGINT 沒被動到，iPhone（接續互通）鏡頭也不會。
+    """
+    signal.signal(signal.SIGUSR1, lambda *_: remote_toggle.__setitem__(0, True))
+
+
 def run_engine(args, ctl: Control | None, remote_toggle) -> None:
     """主流程。ctl 為 None＝CLI 版（行為與加入控制模式前相同）。"""
     bg_path = (Path(args.data_dir).expanduser() / "background.png") if args.data_dir else DEFAULT_BG
@@ -662,6 +673,7 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
                 raise NoCamera(f"讀不到影片檔 {args.video_file}")
         else:
             cap, first = open_camera(args.camera_name, args.width, args.height)
+            _install_usr1(remote_toggle)  # 鏡頭一開，系統特效可能已經把 SIGUSR1 設成忽略
         print(f"📷 使用鏡頭：{cap.name}（pid {os.getpid()}）")
         H, W = first.shape[:2]
         if (W, H) != (args.width, args.height):
@@ -714,8 +726,14 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
                 ctl.emit("need_bg")
         print("🫵  兩指併攏放眉心 → 瞬間移動。再做一次 → 回來。按 v 手動切換、b 重拍背景、q 離開。")
         last_alive = time.time()
+        usr1_at = last_alive
         while True:
             now = time.time()
+            if now - usr1_at >= 0.5:
+                # 系統特效是鏡頭出畫面「之後」才非同步蓋掉 SIGUSR1，只在開鏡頭後裝一次不夠；
+                # 定時重新宣告，最壞只會漏掉蓋掉後 0.5 秒內的訊號（sigaction 幾乎沒成本）。
+                usr1_at = now
+                _install_usr1(remote_toggle)
             if ctl:
                 if ctl.quit.is_set():
                     break
@@ -941,9 +959,8 @@ def main() -> int:
 
     signal.signal(signal.SIGTERM, _quit)
     signal.signal(signal.SIGHUP, _quit)
-    # 外部觸發：kill -USR1 <pid> 等於按 v（方便測試，或綁快捷鍵）
     remote_toggle = [False]
-    signal.signal(signal.SIGUSR1, lambda *_: remote_toggle.__setitem__(0, True))
+    _install_usr1(remote_toggle)
 
     ctl = Control() if args.control else None
     if ctl is None:
