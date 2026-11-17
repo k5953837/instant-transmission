@@ -476,8 +476,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func showHUD() {
-        guard let c = hudContent() else { return }
-        hud.show(c)
+        guard let c = hudContent(), hud.show(c) else { return }   // 沒有螢幕、沒真的顯示時不記 EVENT hud
         TestHooks.log("EVENT hud \(c.oneLine)")
     }
 
@@ -498,8 +497,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let s = ev["state"] as? String { engState = s; TestHooks.log("EVENT state \(s)") }
             noFrames = false
         case "need_bg":
+            // need_bg 比 HUD 晚到、HUD 還沒有「尚未拍背景」那一行時才補上；ready 已帶 has_bg=false 時 HUD 早就有了，不重建面板
+            let hadLine = needBg
             needBg = true
-            if hud.isVisible { showHUD() }   // need_bg 比 HUD 晚到時，補上「尚未拍背景」那一行
+            if !hadLine && hud.isVisible { showHUD() }
         case "countdown":
             countdown = ev["n"] as? Int
         case "bg_saved":

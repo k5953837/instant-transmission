@@ -40,10 +40,12 @@ final class HUDController {
     var isVisible: Bool { panel?.isVisible ?? false }
 
     /// 顯示（或換掉正在顯示的內容並重新計時）。放在滑鼠所在螢幕的正中央。
-    func show(_ content: HUDContent) {
+    /// 回傳有沒有真的顯示（沒有任何螢幕時是 false）。
+    @discardableResult
+    func show(_ content: HUDContent) -> Bool {
         dismiss()
         let p = makePanel(content)
-        guard position(p) else { return }   // 一個螢幕都沒有（例如剛拔掉所有顯示器）：不顯示，也不留下 panel
+        guard position(p) else { return false }   // 一個螢幕都沒有（例如剛拔掉所有顯示器）：不顯示，也不留下 panel
         panel = p
         p.alphaValue = 1
         p.orderFrontRegardless()   // 不啟動 App、不搶 key
@@ -51,6 +53,7 @@ final class HUDController {
         let t = Timer(timeInterval: hold, repeats: false) { [weak self] _ in self?.fadeOut() }
         RunLoop.main.add(t, forMode: .common)   // 選單追蹤中（event tracking mode）計時也要照走
         timer = t
+        return true
     }
 
     /// 立刻收起，不淡出（階段離開執行中／錯誤、或要換內容時用）。
