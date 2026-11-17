@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo/mark-512.png" alt="瞬間移動 logo" width="160"></p>
+
 # 瞬間移動虛擬鏡頭（Instant Transmission Cam）
 
 食指＋中指併攏放在眉心，停 0.8 秒 → 你在 Google Meet 裡「咻」地消失，只剩空房間。

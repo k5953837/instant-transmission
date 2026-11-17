@@ -17,10 +17,16 @@ mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources"
   "$APP_DIR"/Sources/*.swift \
   -o "$BUNDLE/Contents/MacOS/$NAME"
 
-# 圖示產生要幾秒：快取在 build/AppIcon.icns，只有不存在或 make_icon.swift 比較新才重做
+# 圖示產生要幾秒：快取在 build/AppIcon.icns，只有不存在、或 make_icon.swift／logo SVG 母版比較新才重做
 ICON="$ROOT/build/AppIcon.icns"
-if [[ ! -f "$ICON" || "$APP_DIR/make_icon.swift" -nt "$ICON" ]]; then
-  /usr/bin/swift "$APP_DIR/make_icon.swift" "$ICON"
+LOGO_DIR="$ROOT/assets/logo"
+icon_stale=0
+[[ -f "$ICON" ]] || icon_stale=1
+for src in "$APP_DIR/make_icon.swift" "$LOGO_DIR/mark.svg" "$LOGO_DIR/mark-simple.svg"; do
+  [[ "$src" -nt "$ICON" ]] && icon_stale=1
+done
+if [[ "$icon_stale" == 1 ]]; then
+  /usr/bin/swift "$APP_DIR/make_icon.swift" "$ICON" "$LOGO_DIR"
 fi
 cp "$ICON" "$BUNDLE/Contents/Resources/AppIcon.icns"
 cp "$APP_DIR/Info.plist" "$BUNDLE/Contents/Info.plist"

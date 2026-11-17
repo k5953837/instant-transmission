@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>瞬間移動 簡化版（小尺寸）</title>
+  <defs><clipPath id="body"><rect x="100" y="100" width="824" height="824" rx="184"/></clipPath></defs>
+  <g fill="#FFFFFF"><rect x="100" y="100" width="824" height="824" rx="184"/></g>
+  <g clip-path="url(#body)" fill="#000000">
+    <polygon points="1278.9,599 1262.2,330.9 769.6,496"/>
+    <polygon points="1131,969.4 1242.7,753.7 782.2,651.9"/>
+    <polygon points="760.8,1238 951.1,1141.4 648.2,780.3"/>
+    <polygon points="189.6,1208.8 398.6,1271.4 440.8,750"/>
+    <polygon points="-158.1,887.2 -23.4,1062.6 243,718.6"/>
+    <polygon points="-258.8,438.9 -230,732.8 198.2,542.7"/>
+    <polygon points="0.3,-69.3 -181.3,166.8 284,336.7"/>
+    <polygon points="270.3,-218.2 60.3,-110.5 355.5,206.8"/>
+    <polygon points="771.5,-212.1 538,-256.8 559.7,262.4"/>
+    <polygon points="1237.5,250.3 1107.8,22.3 739.5,382.6"/>
+  </g>
+  <g fill="#FFFFFF" stroke="#FFFFFF" stroke-width="60" stroke-linejoin="round"><circle cx="512" cy="398" r="138"/><path d="M200 790 C200 610 340 536 512 536 C684 536 824 610 824 790 Z"/></g>
+  <g fill="#000000"><circle cx="512" cy="398" r="138"/><path d="M200 790 C200 610 340 536 512 536 C684 536 824 610 824 790 Z"/></g>
+  <path d="M512 160 Q660 500 512 880 Q364 500 512 160 Z" fill="#FFFFFF" stroke="#000000" stroke-width="28" stroke-linejoin="round"/>
+  <g clip-path="url(#body)"><rect x="100" y="100" width="824" height="824" rx="184" fill="none" stroke="#000000" stroke-width="104"/></g>
+</svg>
