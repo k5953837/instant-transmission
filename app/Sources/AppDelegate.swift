@@ -65,6 +65,52 @@ final class StatusLineView: NSView {
     }
 }
 
+// MARK: - 說明文字行（自訂 view：停用的選單項目一律被 AppKit 畫成灰字、對比約 2.3:1，不管 attributedTitle 設了什麼顏色）
+
+/// 多行、會自動換行的說明文字，可帶左邊的小圖示。用在「錯誤的下一步」與選單最下面的熱鍵提示，
+/// 這兩行都不能點，但一定要讀得清楚，所以不能用停用的 NSMenuItem 來畫。
+final class NoteLineView: NSView {
+    private let icon = NSImageView()
+    private let label = NSTextField(wrappingLabelWithString: "")
+    private let hasIcon: Bool
+    private static let textWidth: CGFloat = 300
+    private static let vPad: CGFloat = 5
+
+    init(color: NSColor, symbol: String?) {
+        hasIcon = symbol != nil
+        super.init(frame: NSRect(x: 0, y: 0, width: 240, height: 28))
+        label.font = NSFont.systemFont(ofSize: 13)
+        label.textColor = color
+        label.preferredMaxLayoutWidth = Self.textWidth
+        label.maximumNumberOfLines = 0
+        label.lineBreakMode = .byWordWrapping
+        addSubview(label)
+        if let symbol {
+            icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            icon.contentTintColor = color
+            addSubview(icon)
+        }
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func set(text: String) {
+        label.stringValue = text
+        setAccessibilityLabel(text)
+        // 與 StatusLineView 同一條左邊線：圖示 x=14、文字 x=32（沒有圖示時文字貼 x=14）
+        let textX: CGFloat = hasIcon ? 32 : 14
+        let size = label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: Self.textWidth, height: .greatestFiniteMagnitude))
+            ?? NSSize(width: Self.textWidth, height: 17)
+        let w = min(ceil(size.width), Self.textWidth)
+        let h = ceil(size.height)
+        frame.size = NSSize(width: max(240, textX + Self.textWidth + 14), height: h + Self.vPad * 2)
+        // view 不翻轉：原點在左下。文字區頂端對齊；圖示對齊第一行
+        label.frame = NSRect(x: textX, y: Self.vPad, width: w, height: h)
+        if hasIcon {
+            icon.frame = NSRect(x: 14, y: frame.height - Self.vPad - 16, width: 14, height: 14)
+        }
+    }
+}
+
 // MARK: - 狀態
 
 /// 外殼的階段。**只有 `AppDelegate.transition(to:_:)` 會改它**，轉換必須在 `allowedTransitions` 裡。
@@ -147,6 +193,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let statusLine = NSMenuItem()
     private let statusView = StatusLineView()
     private let hintLine = NSMenuItem()
+    private let detailView = NoteLineView(color: .labelColor, symbol: "info.circle")  // 錯誤的下一步（不能點，所以用 view 畫，不用停用項目）
     private let startStopItem = NSMenuItem()
     private let toggleItem = NSMenuItem()
     private let rebgItem = NSMenuItem()
@@ -158,6 +205,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let loginItem = NSMenuItem()
     private let quitItem = NSMenuItem()
     private let popupHintLine = NSMenuItem()
+    private let popupHintView = NoteLineView(color: NSColor.labelColor.withAlphaComponent(0.75), symbol: nil)
     /// 主選單正在顯示（從狀態列圖示或 ⌃⌥⌘M 打開的都算）。
     private var menuOpen = false
     private let hud = HUDController()
@@ -524,15 +572,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch code {
         case "no_camera":
             fail(short: "找不到有畫面的鏡頭",
-                 detail: "確認 iPhone 在旁邊，或到 系統設定 → 隱私權 → 相機 允許 瞬間移動")
+                 detail: "確認 iPhone 在旁邊，或到 系統設定 → 隱私權與安全性 → 相機 允許 瞬間移動")
         case "vcam_busy":
             fail(short: "虛擬鏡頭被占用",
-                 detail: "虛擬鏡頭正被另一個程式使用（例如終端機的 ./run.sh），先關掉它")
+                 detail: "虛擬鏡頭正被另一個程式使用（例如另一個開著的瞬間移動、OBS）。關掉它後按「重新開始」")
         case "vcam_failed":
             if phase == .running {
                 // 執行到一半才失敗：引擎自己的 msg 說得最準（例如子程序意外結束），多半是別的程式搶走了虛擬鏡頭。
                 fail(short: msg.isEmpty ? "虛擬鏡頭意外結束" : msg,
-                     detail: "可能有另一個程式（例如終端機的 ./run.sh）搶走虛擬鏡頭；關掉它後按「重新開始」")
+                     detail: "可能有另一個程式搶走了虛擬鏡頭。關掉它後按「重新開始」")
             } else {
                 fail(short: "虛擬鏡頭啟動失敗",
                      detail: "OBS Virtual Camera 開不起來：按「重新開始」再試一次")
@@ -690,10 +738,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         quitItem.keyEquivalent = "q"
         quitItem.target = self; quitItem.action = #selector(quitAction)
         popupHintLine.isEnabled = false
-        popupHintLine.attributedTitle = NSAttributedString(string: "看不到圖示？按 ⌃⌥⌘M 在游標處叫出選單", attributes: [
-            .font: NSFont.systemFont(ofSize: 13),
-            .foregroundColor: NSColor.labelColor.withAlphaComponent(0.7),  // 停用的選單項目本來就偏灰，深色模式下次要色 + 12pt 幾乎看不到
-        ])
+        popupHintView.set(text: "看不到圖示？按 ⌃⌥⌘M 在游標處叫出選單")
+        popupHintLine.title = "看不到圖示？按 ⌃⌥⌘M 在游標處叫出選單"  // 給輔助使用（AX）讀；畫面由 popupHintView 負責
+        popupHintLine.view = popupHintView
 
         for it in [statusLine, hintLine, .separator(), startStopItem, toggleItem, rebgItem, .separator(),
                    cameraItem, fxItem, previewItem, .separator(), loginItem, .separator(), quitItem,
@@ -814,12 +861,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             hintLine.isHidden = false
             hintLine.isEnabled = hintAction
             hintLine.action = hintAction ? #selector(rebgAction) : nil
-            hintLine.attributedTitle = NSAttributedString(string: hint, attributes: [
-                .font: NSFont.systemFont(ofSize: 13, weight: hintAction ? .semibold : .regular),
-                .foregroundColor: hintAction ? NSColor.systemOrange : NSColor.labelColor,  // 錯誤的下一步要看得清楚，深色模式下不用次要色
-            ])
-            let sym = hintAction ? "exclamationmark.circle.fill" : "info.circle"
-            hintLine.image = NSImage(systemSymbolName: sym, accessibilityDescription: nil)
+            hintLine.title = hint  // 給輔助使用（AX）讀
+            if hintAction {
+                // 可點的橘色警告行：維持一般選單項目（啟用中的項目 AppKit 會照 attributedTitle 的顏色畫）
+                hintLine.view = nil
+                hintLine.attributedTitle = NSAttributedString(string: hint, attributes: [
+                    .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+                    .foregroundColor: NSColor.systemOrange,
+                ])
+                hintLine.image = NSImage(systemSymbolName: "exclamationmark.circle.fill", accessibilityDescription: nil)
+            } else {
+                // 錯誤的下一步：不能點。停用的項目會被畫成灰字（對比太低），改用自訂 view 才能用主要文字色
+                hintLine.image = nil
+                detailView.set(text: hint)
+                hintLine.view = detailView
+            }
         } else {
             hintLine.isHidden = true
         }

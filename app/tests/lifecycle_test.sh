@@ -231,7 +231,7 @@ case_h() { # 執行中收到 vcam_failed：顯示引擎自己的 msg 與「另�
     wait_phase error 8 || fail "h 前置：沒進入錯誤" "$(status_last)"
     local last ok=0
     last=$(status_last)
-    [[ "$last" == *虛擬鏡頭子程序意外結束* && "$last" == *另一個程式* && "$last" == *重新開始* \
+    [[ "$last" == *虛擬鏡頭子程序意外結束* && "$last" == *另一個程式搶走了虛擬鏡頭* && "$last" == *"關掉它後按「重新開始」"* \
         && "$last" != *"OBS Virtual Camera 開不起來"* ]] && ok=1
     check "h 執行中 vcam_failed：顯示引擎 msg 與搶走虛擬鏡頭的下一步" "$last" [ "$ok" = 1 ]
     end_case

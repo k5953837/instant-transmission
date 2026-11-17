@@ -14,7 +14,8 @@ mkbg() {
     "$1" ${2:-40} ${3:-170} ${4:-40}
 }
 
-# LIVE_STD_MIN：真實畫面的最小「整張像素標準差」（BGR 全部一起算，0～255 尺度）。
+# LIVE_STD_MIN：真實畫面的最小「亮度（灰階）標準差」（0～255 尺度）。
+# 用灰階算，不是把 BGR 三個通道攤平一起算：後者純色板（例如全洋紅）因為通道之間數值差很大，標準差也很高，會被誤當成有紋理的真實畫面。
 # 真實鏡頭畫面有紋理（家具、人、雜訊），標準差遠大於這個值；OBS Virtual Camera 的待機圖、全黑、純色板都是近乎單色（標準差接近 0），
 # 光看「不是綠色」會把它們誤判成真實畫面。10 是保守值：低於它就一定不是在拍東西。要調就改這一個地方。
 LIVE_STD_MIN=10
@@ -28,8 +29,8 @@ import cv2,sys
 f=cv2.imread(sys.argv[1])
 if f is None: print('讀不到圖', sys.argv[1], file=sys.stderr); sys.exit(2)
 b,g,r=f.reshape(-1,3).mean(0)
-sd=float(f.std())
-print('BGR mean',[round(b),round(g),round(r)],'std',round(sd,1), file=sys.stderr)
+sd=float(cv2.cvtColor(f,cv2.COLOR_BGR2GRAY).std())  # 亮度的空間變化；純色板為 0
+print('BGR mean',[round(b),round(g),round(r)],'luma std',round(sd,1), file=sys.stderr)
 if g>120 and g>b+60 and g>r+60: sys.exit(0)
 if sd<=float(sys.argv[2]): print('近乎單色（待機圖／黑畫面？）', file=sys.stderr); sys.exit(4)
 sys.exit(3)" "$1" "$LIVE_STD_MIN"
