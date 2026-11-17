@@ -49,7 +49,7 @@ on run argv
   end tell
 end run
 OSA
-# 讀路徑最後一個項目的勾選記號（✓ 或 -）。選單關著也讀得到（外殼每次狀態改變都會更新項目）。
+# 讀路徑最後一個項目的勾選記號（✓ 或 -；項目不存在就失敗、印空字串）。選單關著也讀得到（外殼每次狀態改變都會更新項目）。
 cat > "$TMP/menu_mark.applescript" <<'OSA'
 on run argv
   tell application "System Events"
@@ -58,8 +58,11 @@ on run argv
       repeat with i from 1 to (count of argv) - 1
         set cur to menu 1 of menu item (item i of argv) of cur
       end repeat
+      -- 項目不存在要讓 osascript 失敗（呼叫端拿到空字串），不能被當成「沒勾選」；只有讀記號這一步的錯誤（沒勾選時可能讀不到）才算 "-"
+      set mi to menu item (item -1 of argv) of cur
+      if not (exists mi) then error "沒有項目 " & (item -1 of argv)
       try
-        set v to value of attribute "AXMenuItemMarkChar" of menu item (item -1 of argv) of cur
+        set v to value of attribute "AXMenuItemMarkChar" of mi
         if v is missing value then return "-"
         return v as text
       on error
@@ -126,6 +129,7 @@ trap 'exit 130' INT TERM   # 被中斷時也要走 EXIT 的清理
 # ---------- 事前檢查 ----------
 [[ -d $APP ]] || { echo "沒有安裝 $APP，先跑 scripts/build_app.sh"; exit 2; }
 [[ -z "$(app_pids)" ]] || { echo "$APP 已經在執行，先結束它再測"; exit 2; }
+bundle_running && { echo "有另一份 瞬間移動（$BUNDLE_ID，例如 build/ 裡的）正在執行，先結束它再測"; exit 2; }
 [[ -z "$(engine_pids)" ]] || { echo "已有包內引擎行程在跑，先處理再測"; exit 2; }
 vcam_locked && { echo "OBS Virtual Camera 正被別的程式使用，先關掉再測"; exit 2; }
 [[ "$(osascript -e 'application id "com.obsproject.obs-studio" is running' 2>/dev/null)" == true ]] \
@@ -178,9 +182,12 @@ default_of() { defaults export $TEST_DOMAIN - 2>/dev/null | plutil -extract "$1"
 readback() {
   local i why
   for ((i = 0; i < $3; i++)); do
+    # is_green 讀不到圖時回 2：不能把「讀不到」當成 live（真實畫面）
     if grab "$2"; then
-      if why=$(is_green "$2" 2>&1); then [[ $1 == green ]] && { READBACK_WHY=$why; return 0; }
-      else [[ $1 == live ]] && { READBACK_WHY=$why; return 0; }; fi
+      if [[ $1 == green ]]; then why=$(is_green "$2" 2>&1) && { READBACK_WHY=$why; return 0; }
+      else why=$(is_live "$2" 2>&1) && { READBACK_WHY=$why; return 0; }; fi
+    else
+      why="讀不到虛擬鏡頭"
     fi
     sleep 0.5
   done
@@ -265,7 +272,7 @@ case_m3() {
     sleep 0.25
   done
   ((changed)) || { fail "m3 重拍背景：倒數完 15 秒內背景檔沒換（mtime／內容都沒變）" "倒數 ${seen[*]}，$watch"; return; }
-  if is_green "$watch" 2>/dev/null; then fail "m3 重拍背景：背景檔換了但仍是背景板綠色（沒有拍到即時畫面）"; return; fi
+  is_live "$watch" 2>/dev/null || { fail "m3 重拍背景：背景檔換了但仍是背景板綠色或讀不到（沒有拍到即時畫面）"; return; }
   poll 20 0.25 row1_has 輸出中 || { fail "m3 重拍背景：存好後第一行沒回到輸出中" "第一行=$(row1)"; return; }
   # 新背景生效：消失 → 讀回應該長得像新背景、不像原來的綠色板
   local base ok=0
@@ -308,10 +315,13 @@ case_m4() {
 # ---------- m5 ----------
 # 內建引擎在有 --video-file 時一律讀影片（--camera-name 不會被用到），所以這裡驗的是「外殼真的重啟引擎、命令列帶對參數」，不是真的換了鏡頭。
 case_m5() {
-  local cams cam pid0 pid1 pid2 cmd ok=0 auto="自動（MacBook → iPhone）" runs t0 d1
-  cams=("${(@f)$(osascript "$TMP/menu_cameras.applescript" 2>"$TMP/menu.err")}")
+  local cams cam pid0 pid1 pid2 cmd ok=0 auto="自動（MacBook → iPhone）" runs t0 d1 out
+  # 列不出來（AX 出錯、子選單壞掉）是 FAIL，不是 SKIP：只有清單讀到了、有「自動」、但沒有實體鏡頭才略過
+  out=$(osascript "$TMP/menu_cameras.applescript" 2>"$TMP/menu.err") || { menu_cancel; fail "m5 鏡頭：讀不到「鏡頭」子選單" "$(cat "$TMP/menu.err")"; return; }
+  cams=("${(@f)out}")
+  (( ${cams[(Ie)$auto]} )) || { fail "m5 鏡頭：「鏡頭」子選單沒有「$auto」" "項目：${(j:、:)cams}"; return; }
   cam=${${cams:#"$auto"}[1]}   # 第一個「自動」以外的鏡頭
-  if [[ -z $cam ]]; then menu_cancel; skip "m5 鏡頭" "（選單裡沒有列出任何實體鏡頭，沒東西可選）"; return; fi
+  if [[ -z $cam ]]; then skip "m5 鏡頭" "（選單裡沒有列出任何實體鏡頭，沒東西可選）"; return; fi
   pid0=$(engine_pid); runs=$(phase_count running)
   t0=$EPOCHREALTIME
   menu_click 鏡頭 "$cam" || { fail "m5 鏡頭：點不到 鏡頭 ▸ $cam" "$(cat "$TMP/menu.err")"; return; }
@@ -362,7 +372,7 @@ case_m6() {
 # ---------- m7 ----------
 case_m7() {
   local ok=0 j
-  [[ "$(menu_mark 登入時啟動)" == "-" ]] || { fail "m7 登入時啟動：事前就已勾選"; return; }
+  [[ "$(menu_mark 登入時啟動)" == "-" ]] || { fail "m7 登入時啟動：事前就已勾選或讀不到項目" "勾選=$(menu_mark 登入時啟動)"; return; }
   menu_click 登入時啟動 || { fail "m7 登入時啟動：點不到" "$(cat "$TMP/menu.err")"; return; }
   poll 20 0.25 test -f "$LOGIN_PLIST" || { fail "m7 登入時啟動：點了之後沒有 plist"; return; }
   plutil -lint "$LOGIN_PLIST" >/dev/null || { fail "m7 登入時啟動：plist 沒過 plutil -lint" "$(plutil -lint "$LOGIN_PLIST")"; return; }
@@ -383,6 +393,8 @@ case_m8() {
   launch_app m8 --login
   poll 120 0.25 has_app && poll 120 0.25 menubar_ready || { fail "m8 待命啟動：App 沒起來"; return; }
   sleep 6
+  # 下面的點擊用行程名稱找 App：自己開的實例必須還在，才不會點到別的同名 App
+  has_app || { fail "m8 待命啟動：App 啟動後又自己結束了" "$(tail -3 "$STATUS" | tr '\n' ';')"; return; }
   local ok=0
   no_engine && lock_free && row1_has 待命 && menu_has 開始 && ok=1
   ((ok)) || { fail "m8 --login 啟動後 6 秒：不是待命" "引擎=$(engine_pids | tr '\n' ' ') 鎖=$(vcam_locked && echo 持有 || echo 空閒) 第一行=$(row1)"; return; }
@@ -395,6 +407,7 @@ case_m8() {
 
 # ---------- m9 ----------
 case_m9() {
+  has_app || { fail "m9 結束：沒有本測試開的 App 可結束（不去點別的同名 App 的「結束」）"; return; }
   menu_click 結束 || { fail "m9 結束：點不到「結束」" "$(cat "$TMP/menu.err")"; return; }
   local ok=0 t0=$EPOCHREALTIME
   poll 40 0.2 no_app && poll 40 0.2 no_engine && poll 40 0.2 lock_free && ok=1

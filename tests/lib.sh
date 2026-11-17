@@ -14,14 +14,19 @@ mkbg() {
     "$1" ${2:-40} ${3:-170} ${4:-40}
 }
 
-# is_green <jpg>：整張平均色是不是綠色（g>120 且比 b、r 都高 60 以上）；平均色印到 stderr
+# is_green <jpg>：整張平均色是不是綠色（g>120 且比 b、r 都高 60 以上）；平均色印到 stderr。
+# 結束碼：0 綠色、1 不是綠色、2 讀不到圖（空檔／壞檔）——「不是綠色」要用 is_live，別用 `! is_green`（讀不到圖也會被當成真實畫面）。
 is_green() {
   $PY -c "
 import cv2,sys
-f=cv2.imread(sys.argv[1]); b,g,r=f.reshape(-1,3).mean(0)
+f=cv2.imread(sys.argv[1])
+if f is None: print('讀不到圖', sys.argv[1], file=sys.stderr); sys.exit(2)
+b,g,r=f.reshape(-1,3).mean(0)
 print('BGR mean',[round(b),round(g),round(r)], file=sys.stderr)
 sys.exit(0 if (g>120 and g>b+60 and g>r+60) else 1)" "$1"
 }
+# is_live <jpg>：讀得到圖、而且不是綠色背景板（真實畫面）才回 0；平均色印到 stderr
+is_live() { is_green "$1"; (( $? == 1 )); }
 
 # poll <tries> <sleep> <cmd...>：最多執行 tries 次 cmd（每次之間睡 sleep 秒），成功回 0、全失敗回 1。
 # 所有「等到某條件」的測試等待都建立在這一個原語上。
@@ -77,7 +82,10 @@ count_lines() { local n opt=--; [[ $1 == -E ]] && { opt=-E; shift; }; n=$(comman
 # bundle_pids <執行檔路徑前綴>：命令列含該路徑的行程 pid（pgrep -f 比對整條命令列，含 multiprocessing 子程序）
 bundle_pids() { pgrep -f -- "$1" 2>/dev/null || true; }
 
-# ---------- 已安裝 App 的測試共用（e2e_app.sh、e2e_menu.sh）：呼叫端先設好 APP_BIN、ENGINE_PATH ----------
+# ---------- 已安裝 App 的測試共用（e2e_app.sh、e2e_menu.sh）：呼叫端先設好 APP_BIN、ENGINE_PATH、BUNDLE_ID ----------
+# bundle_running：任何路徑的同 bundle id App 正在執行（例如 build/瞬間移動.app）。只比對 APP_BIN 不夠：
+# 下面的 System Events 操作是用行程名稱「瞬間移動」找 App，另一份在跑時會點到使用者的那一份（例如點它的「結束」）。
+bundle_running() { [[ "$(osascript -e "application id \"$BUNDLE_ID\" is running" 2>/dev/null)" == true ]]; }
 app_pids() { bundle_pids "$APP_BIN"; }
 engine_pids() { bundle_pids "$ENGINE_PATH"; }
 has_app() { [[ -n "$(app_pids)" ]]; }

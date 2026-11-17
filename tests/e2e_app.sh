@@ -38,6 +38,7 @@ trap 'exit 130' INT TERM   # 被中斷時也要走 EXIT 的清理
 # ---------- 事前檢查 ----------
 [[ -d $APP ]] || { echo "沒有安裝 $APP，先跑 scripts/build_app.sh"; exit 2; }
 [[ -z "$(app_pids)" ]] || { echo "$APP 已經在執行，先結束它再測"; exit 2; }
+bundle_running && { echo "有另一份 瞬間移動（$BUNDLE_ID，例如 build/ 裡的）正在執行，先結束它再測"; exit 2; }
 [[ -z "$(engine_pids)" ]] || { echo "已有包內引擎行程在跑，先處理再測"; exit 2; }
 vcam_locked && { echo "OBS Virtual Camera 正被別的程式使用，先關掉再測"; exit 2; }
 # 這裡只設 IT_DATA_DIR（沒有 IT_TEST_CONTROL），外殼啟動時會真的請 OBS Studio 結束：別替使用者關掉正在錄影／直播的 OBS
@@ -92,7 +93,7 @@ case_a() {
   for i in {1..8}; do
     wait_last live 30 || continue
     if grab_stable live "$TMP/a.jpg"; then
-      if why=$(is_green "$TMP/a.jpg" 2>&1); then why="live 狀態讀回卻是綠色板 $why"; else ok=1; fi
+      if why=$(is_live "$TMP/a.jpg" 2>&1); then ok=1; else why="live 狀態讀回不是真實畫面 $why"; fi
       break
     fi
   done
@@ -144,7 +145,7 @@ case_c() {
     if ! wait_count live $base 4; then why="再按熱鍵後 4 秒內沒有回來"; continue; fi
     sleep 0.3
     grab_stable live "$TMP/c2.jpg" || { why="熱鍵回來後讀回時狀態有變動"; continue; }
-    if BGR2=$(is_green "$TMP/c2.jpg" 2>&1); then why="熱鍵回來後讀回仍是背景板 $BGR2"; ok=-1; break; fi
+    if ! BGR2=$(is_live "$TMP/c2.jpg" 2>&1); then why="熱鍵回來後讀回不是真實畫面 $BGR2"; ok=-1; break; fi
     ok=1; why="消失 $BGR1、回來 $BGR2"; break
   done
   ((ok == 1)) && pass "c 真熱鍵：按 ⌃⌥⌘T → 消失（綠）→ 再按回來（真實畫面）（$why）" || fail "c 真熱鍵" "$why$tried"

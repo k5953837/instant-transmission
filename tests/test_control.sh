@@ -46,7 +46,7 @@ if waitlog '"ready"' $TMP/ev.log 240; then
   echo rebg >&3
   if waitlog '"n": 4' $TMP/ev.log 60 || waitlog '"n":4' $TMP/ev.log 5; then
     grab $TMP/live.jpg
-    is_green $TMP/live.jpg && fail "rebg 倒數期間讀回仍是綠色（虛擬鏡頭沒送即時畫面）" || pass "rebg 倒數期間讀回是即時畫面（非綠色）"
+    is_live $TMP/live.jpg && pass "rebg 倒數期間讀回是即時畫面（非綠色）" || fail "rebg 倒數期間讀回不是即時畫面（仍是綠色或讀不到圖）"
   else fail "沒等到 countdown 4"; fi
   waitlog bg_saved $TMP/ev.log 120 || fail "沒等到 bg_saved"
   echo quit >&3; exec 3>&-
