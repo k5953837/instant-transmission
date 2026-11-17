@@ -48,6 +48,14 @@ phase() { grep '^PHASE ' "$STATUS" 2>/dev/null | tail -1 | awk '{print $2}'; }
 status_last() { grep '^PHASE ' "$STATUS" 2>/dev/null | tail -1; }
 history_has() { grep -q -- "$1" "$STATUS" 2>/dev/null; }
 count_lines() { grep -c -- "$1" "$2" 2>/dev/null || true; }
+waitlog() { # waitlog <pattern> <檔案> <次數>：每 0.25 秒看一次檔案有沒有符合的行
+    local i
+    for ((i = 0; i < $3; i++)); do
+        grep -q -- "$1" "$2" 2>/dev/null && return 0
+        sleep 0.25
+    done
+    return 1
+}
 
 wait_phase() { # wait_phase <階段> <逾時秒>
     local want="$1" limit=$(($2 * 10)) i=0
@@ -83,10 +91,10 @@ new_case() {
     exec 9<>"$FIFO"            # 自己也持有 FIFO，外殼死了寫入不會卡住
     defaults delete "$SUITE" 2>/dev/null
 }
-launch_shell() {
+launch_shell() { # launch_shell [App 參數…]（例如 --login）；IT_TEST_HUD_HOLD 這類額外環境變數由呼叫端 export
     IT_TEST_CONTROL="$FIFO" IT_TEST_STATUS="$STATUS" \
     IT_ENGINE="$PY" IT_ENGINE_ARGS="-u $MOCK --tag $TAG" \
-        "$BIN" >"$CASE_DIR/shell.out" 2>&1 &
+        "$BIN" "$@" >"$CASE_DIR/shell.out" 2>&1 &
     SHELL_PID=$!
 }
 ctl() { echo "$1" >&9; }
@@ -275,7 +283,47 @@ case_j() { # IT_DATA_DIR 覆蓋資料夾；IT_ENGINE_ARGS 在沒設 IT_ENGINE �
     end_case
 }
 
-case_a; case_b; case_c; case_d; case_e; case_f; case_g; case_h; case_i; case_j
+case_k() { # 啟動提示（HUD）與 ⌃⌥⌘M 選單：ready 後出現 HUD、--login 待命不出現、FIFO popup 與熱鍵走同一個動作
+    new_case k
+    launch_shell
+    wait_phase running 8 || fail "k 前置：沒進入執行中" "$(status_last)"
+    local hud ok=0
+    waitlog '^EVENT hud 瞬間移動：輸出中' "$STATUS" 20
+    hud=$(grep '^EVENT hud ' "$STATUS" | head -1)
+    [[ "$hud" == *瞬間移動：輸出中* && "$hud" == *"⌃⌥⌘T"* && "$hud" == *"⌃⌥⌘M"* ]] && ok=1
+    check "k1 ready 後顯示 HUD（輸出中＋兩個熱鍵）" "$hud" [ "$ok" = 1 ]
+    ctl popup
+    check "k2 FIFO popup → EVENT popup" "$(tail -3 "$STATUS")" waitlog '^EVENT popup' "$STATUS" 20
+    ctl popup                                   # 選單開著時再按一次＝收起來，不會開第二個
+    sleep 0.5
+    ctl cancelmenu
+    sleep 0.3
+    ok=0
+    [[ "$(count_lines '^EVENT popup' "$STATUS")" == 1 && "$(phase)" == running ]] && ok=1
+    check "k3 選單開著再按一次是收起來（只記一次 popup）、外殼仍在執行中" \
+        "popup 次數=$(count_lines '^EVENT popup' "$STATUS") 階段=$(phase)" [ "$ok" = 1 ]
+    end_case
+
+    new_case k2
+    launch_shell --login
+    sleep 1.5
+    ok=0
+    [[ ( -z "$(phase)" || "$(phase)" == standby ) && "$(count_lines '^EVENT hud' "$STATUS")" == 0 ]] && ok=1
+    check "k4 --login 待命：沒有 HUD" "階段=$(phase) HUD 次數=$(count_lines '^EVENT hud' "$STATUS")" [ "$ok" = 1 ]
+    ctl start
+    wait_phase running 8 || fail "k4 前置：按開始後沒進入執行中" "$(status_last)"
+    check "k5 按開始之後 ready → 顯示 HUD" "$(tail -3 "$STATUS")" waitlog '^EVENT hud 瞬間移動：輸出中' "$STATUS" 20
+    end_case
+
+    new_case k3; export MOCK_FAIL=no_camera
+    launch_shell
+    wait_phase error 5 || fail "k6 前置：沒進入錯誤" "$(status_last)"
+    check "k6 致命錯誤 → HUD 顯示簡短原因與下一步" "$(grep '^EVENT hud' "$STATUS" | head -1)" \
+        waitlog '^EVENT hud 瞬間移動：找不到有畫面的鏡頭 | 確認 iPhone.* | ⌃⌥⌘M 叫出選單 → 重新開始' "$STATUS" 20
+    end_case
+}
+
+case_a; case_b; case_c; case_d; case_e; case_f; case_g; case_h; case_i; case_j; case_k
 
 echo "----"
 if ((FAILS == 0)); then echo "ALL PASS"; else echo "$FAILS FAIL"; fi

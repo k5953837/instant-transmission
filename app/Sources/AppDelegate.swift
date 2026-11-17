@@ -119,9 +119,24 @@ func performOnMainRunLoop(_ block: @escaping () -> Void) {
     CFRunLoopWakeUp(CFRunLoopGetMain())
 }
 
-/// 熱鍵 ⌃⌥⌘T（Carbon RegisterEventHotKey，不需要輔助使用權限）。
-private func hotKeyHandler(_: EventHandlerCallRef?, _: EventRef?, _: UnsafeMutableRawPointer?) -> OSStatus {
-    DispatchQueue.main.async { (NSApp.delegate as? AppDelegate)?.toggleVanish() }
+/// 熱鍵（Carbon RegisterEventHotKey，不需要輔助使用權限）：id 1＝⌃⌥⌘T 消失／出現，id 2＝⌃⌥⌘M 在游標處叫出選單。
+private let hotKeyIDToggle: UInt32 = 1
+private let hotKeyIDMenu: UInt32 = 2
+
+private func hotKeyHandler(_: EventHandlerCallRef?, _ event: EventRef?, _: UnsafeMutableRawPointer?) -> OSStatus {
+    var hk = EventHotKeyID()
+    let st = GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                               nil, MemoryLayout<EventHotKeyID>.size, nil, &hk)
+    guard st == noErr else { return st }
+    switch hk.id {
+    case hotKeyIDToggle:
+        DispatchQueue.main.async { (NSApp.delegate as? AppDelegate)?.toggleVanish() }
+    case hotKeyIDMenu:
+        // popUp 會一直卡到選單關閉：不能放在 main queue 的區塊裡（原因見 performOnMainRunLoop）
+        performOnMainRunLoop { (NSApp.delegate as? AppDelegate)?.popUpMenuAtCursor() }
+    default:
+        break
+    }
     return noErr
 }
 
@@ -142,6 +157,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let previewItem = NSMenuItem()
     private let loginItem = NSMenuItem()
     private let quitItem = NSMenuItem()
+    private let popupHintLine = NSMenuItem()
+    /// 主選單正在顯示（從狀態列圖示或 ⌃⌥⌘M 打開的都算）。
+    private var menuOpen = false
+    private let hud = HUDController()
 
     // 引擎與狀態
     private(set) var phase: Phase = .standby
@@ -161,6 +180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 背景沒存成功的暫時提示；下一次重拍背景、拍成功或重新啟動時清掉。
     private var bgHint: String?
     private var hotKeyRef: EventHotKeyRef?
+    private var menuHotKeyRef: EventHotKeyRef?
     private var signalSources: [DispatchSourceSignal] = []
     /// 引擎狀態是「已消失」或「消失中」（選單顯示「出現」、圖示改成虛線人像）。
     private var isGone: Bool { engState == "gone" || engState == "vanishing" }
@@ -174,6 +194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .filter { $0.processIdentifier != mine }
         if !others.isEmpty && !TestHooks.enabled { NSApp.terminate(nil); return }
 
+        if let a = TestHooks.appearanceOverride { NSApp.appearance = a }
         buildMenu()
         installHotKey()
         installSignalHandlers()
@@ -192,6 +213,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if phase != .quitting { transition(to: .quitting) }
         TestHooks.log("EVENT quit_begin")
+        menu.cancelTracking()   // 選單若開著（⌃⌥⌘M 叫出來的 popUp 會卡住 run loop），先收掉，結束流程才走得下去
         guard let e = engine else { return .terminateNow }
         // 引擎還沒回報結束：非阻塞地收掉它，engineExited 在 .quitting 時才回覆「可以結束」。
         e.stop()
@@ -219,9 +241,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func installHotKey() {
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         InstallEventHandler(GetApplicationEventTarget(), hotKeyHandler, 1, &spec, nil, nil)
-        let id = EventHotKeyID(signature: OSType(0x49545458), id: 1)  // 'ITTX'
-        RegisterEventHotKey(UInt32(kVK_ANSI_T), UInt32(controlKey | optionKey | cmdKey), id,
+        let mods = UInt32(controlKey | optionKey | cmdKey)
+        let sig = OSType(0x49545458)  // 'ITTX'
+        RegisterEventHotKey(UInt32(kVK_ANSI_T), mods, EventHotKeyID(signature: sig, id: hotKeyIDToggle),
                             GetApplicationEventTarget(), 0, &hotKeyRef)
+        RegisterEventHotKey(UInt32(kVK_ANSI_M), mods, EventHotKeyID(signature: sig, id: hotKeyIDMenu),
+                            GetApplicationEventTarget(), 0, &menuHotKeyRef)
+    }
+
+    /// ⌃⌥⌘M：在游標處彈出同一個選單（選單列圖示被擠出螢幕時的備援入口）。
+    /// 必須在主執行緒的 run loop 上呼叫（不是 main queue）：popUp 會一直卡到選單關閉。
+    /// 選單已經開著時再按一次就收起來。
+    func popUpMenuAtCursor() {
+        if menuOpen { menu.cancelTracking(); return }
+        guard phase != .quitting else { return }
+        TestHooks.log("EVENT popup")
+        refresh()   // 第一行狀態先更新再顯示
+        menu.popUp(positioning: nil, at: menuOrigin(), in: nil)
+    }
+
+    /// 選單左上角的位置：預設是游標處；游標靠近螢幕下緣／右緣時往上、往左挪，讓整份選單放得下
+    /// （放不下的話 macOS 會把選單縮成要捲動的樣子，最下面的「結束」就看不到）。
+    private func menuOrigin() -> NSPoint {
+        var p = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(p, $0.frame, false) }) ?? NSScreen.main else { return p }
+        let vis = screen.visibleFrame
+        let size = menu.size
+        if p.y - size.height < vis.minY { p.y = min(vis.maxY, vis.minY + size.height) }
+        if p.x + size.width > vis.maxX { p.x = max(vis.minX, vis.maxX - size.width) }
+        return p
     }
 
     // MARK: 引擎生命週期
@@ -240,6 +288,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return false
         }
         phase = new
+        if new.kind != .running && new.kind != .error { hud.dismiss() }   // 離開執行中／錯誤就收掉還沒消失的提示
         if new.kind == .standby || new.kind == .starting { resetRunState() }
         apply()
         refresh()
@@ -382,11 +431,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// 致命錯誤：只有啟動中／執行中能轉成錯誤；停止中收到的由轉換表擋掉（不會冒出可按的「重新開始」）。
     private func fail(short: String, detail: String?) {
-        transition(to: .error) {
+        let entered = transition(to: .error) {
             self.errorShort = short
             self.errorDetail = detail
             self.countdown = nil
         }
+        if entered { showHUD() }
     }
 
     private func resetRunState() {
@@ -401,6 +451,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         bgHint = nil
     }
 
+    // MARK: 啟動提示（HUD）
+
+    private static let hotkeyHint = "⌃⌥⌘T 消失／出現 · ⌃⌥⌘M 叫出選單"
+
+    /// 依目前階段組 HUD 內容：執行中＝輸出中＋鏡頭＋熱鍵；錯誤＝簡短原因＋下一步。其他階段不顯示。
+    private func hudContent() -> HUDContent? {
+        switch phase {
+        case .running:
+            var lines: [(text: String, style: HUDLineStyle)] = [(cameraName ?? "鏡頭", .name)]
+            if needBg { lines.append(("尚未拍背景：⌃⌥⌘M → 重拍背景", .warning)) }
+            lines.append((Self.hotkeyHint, .hint))
+            return HUDContent(dot: .systemGreen, title: "瞬間移動：輸出中", lines: lines, hold: needBg ? 3.2 : 2.2)
+        case .error:
+            var lines: [(text: String, style: HUDLineStyle)] = []
+            if let d = errorDetail { lines.append((d, .secondary)) }
+            lines.append(("⌃⌥⌘M 叫出選單 → 重新開始", .hint))
+            return HUDContent(dot: .systemRed, title: "瞬間移動：\(errorShort ?? "發生錯誤")", lines: lines, hold: 4)
+        default:
+            return nil
+        }
+    }
+
+    private func showHUD() {
+        guard let c = hudContent() else { return }
+        hud.show(c)
+        TestHooks.log("EVENT hud \(c.oneLine)")
+    }
+
     // MARK: 事件
 
     private func handle(event ev: [String: Any]) {
@@ -408,16 +486,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch name {
         case "ready":
             // 只有啟動中能變執行中；停止中／結束中／錯誤中遲來的 ready 會被轉換表擋掉。
-            transition(to: .running) {
+            let entered = transition(to: .running) {
                 self.cameraName = ev["camera"] as? String
                 self.needBg = !((ev["has_bg"] as? Bool) ?? true)
             }
+            if entered { showHUD() }   // 手動開啟／選單開始／重新開啟／換鏡頭重啟都會到這裡；--login 待命不會
             return  // transition 已經 refresh
         case "state":
             if let s = ev["state"] as? String { engState = s; TestHooks.log("EVENT state \(s)") }
             noFrames = false
         case "need_bg":
             needBg = true
+            if hud.isVisible { showHUD() }   // need_bg 比 HUD 晚到時，補上「尚未拍背景」那一行
         case "countdown":
             countdown = ev["n"] as? Int
         case "bg_saved":
@@ -561,6 +641,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let item = NSMenuItem()
             item.representedObject = arg == "auto" ? "" : arg
             pickCamera(item)
+        case "popup": popUpMenuAtCursor()
+        case "cancelmenu": menu.cancelTracking()
         case "quit": quitAction()
         default: NSLog("test: 不認得的控制指令 %@", line)
         }
@@ -604,9 +686,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         quitItem.title = "結束"
         quitItem.keyEquivalent = "q"
         quitItem.target = self; quitItem.action = #selector(quitAction)
+        popupHintLine.isEnabled = false
+        popupHintLine.attributedTitle = NSAttributedString(string: "看不到圖示？按 ⌃⌥⌘M 在游標處叫出選單", attributes: [
+            .font: NSFont.systemFont(ofSize: 12),
+            .foregroundColor: NSColor.secondaryLabelColor,
+        ])
 
         for it in [statusLine, hintLine, .separator(), startStopItem, toggleItem, rebgItem, .separator(),
-                   cameraItem, fxItem, previewItem, .separator(), loginItem, .separator(), quitItem] {
+                   cameraItem, fxItem, previewItem, .separator(), loginItem, .separator(), quitItem,
+                   .separator(), popupHintLine] {
             menu.addItem(it)
         }
 
@@ -616,7 +704,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
-        if menu === self.menu { refresh() }  // 鏡頭子選單由 menuNeedsUpdate 在打開時重建
+        if menu === self.menu { menuOpen = true; refresh() }  // 鏡頭子選單由 menuNeedsUpdate 在打開時重建
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        if menu === self.menu { menuOpen = false }
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {

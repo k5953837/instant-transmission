@@ -124,3 +124,16 @@ finder_front() { [[ "$(front_app)" == Finder ]]; }
 menu_cancel() {
   osascript -e 'tell application "System Events" to tell process "瞬間移動" to perform action "AXCancel" of menu 1 of menu bar item 1 of menu bar 1' >/dev/null 2>&1
 }
+
+# front_pid：最前面程式的 unix pid（System Events）
+front_pid() { osascript -e 'tell application "System Events" to get unix id of first process whose frontmost is true' 2>/dev/null; }
+# front_is_ours：最前面的程式是 瞬間移動 外殼或它的包內引擎——「搶走焦點」的真正定義。
+# 前景是別的程式（Finder、Slack、使用者剛好點的任何 App）都不算：不能要求前景「剛好還是 Finder」，使用者隨時可能自己切換。
+front_is_ours() {
+  local p
+  p=$(front_pid)
+  [[ -n $p ]] && { app_pids | command grep -qx -- "$p" || engine_pids | command grep -qx -- "$p"; }
+}
+
+# build_winlist <輸出路徑>：編 tests/winlist.swift（列出某 pid 的視窗：ID／layer／是否在螢幕上／是否與顯示器相交／範圍）
+build_winlist() { swiftc -O tests/winlist.swift -o "$1" 2>"$1.err"; }

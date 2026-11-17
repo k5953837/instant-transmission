@@ -1,9 +1,9 @@
-import Foundation
+import AppKit
 
 /// 測試專用的外掛點。控制通道等主要功能只有 `IT_TEST_CONTROL=<fifo 路徑>` 有設時才啟用；
 /// 下面列的其他 IT_* 環境變數各自生效。全部都沒設時整個檔案不影響外殼行為。
 ///
-/// - 控制通道：外殼從 FIFO 讀一行一個指令（`start`／`stop`／`toggle`／`camera <名稱|auto>`／`quit`），
+/// - 控制通道：外殼從 FIFO 讀一行一個指令（`start`／`stop`／`toggle`／`camera <名稱|auto>`／`popup`／`cancelmenu`／`quit`），
 ///   由 AppDelegate 轉成與選單項目相同的動作方法，這裡只負責讀行、排到主執行緒。
 /// - 狀態檔：`IT_TEST_STATUS=<檔案>` 有設時，每次階段轉換與關鍵事件都附加寫一行（最後一行 PHASE 就是現況）。
 /// - 啟用時外殼不會去結束真正的 OBS、設定改存獨立的 UserDefaults 網域、也略過「已有另一個實例」檢查。
@@ -15,6 +15,9 @@ import Foundation
 ///   放在標準引擎參數**前面**（直譯器參數，如 `-u mock.py`）。
 /// - `IT_ENGINE_ARGS`（沒設 IT_ENGINE）：附加在內建引擎的標準參數**後面**（例如 `--video-file X --crop … --hold 0.4`）。
 /// - `IT_TEST_STATUS=<檔案>`：沒設 IT_TEST_CONTROL 也會寫狀態檔（只觀察、不改變外殼行為）。
+///   啟動提示（HUD）顯示時寫 `EVENT hud <一行文字>`，⌃⌥⌘M／`popup` 叫出選單時寫 `EVENT popup`。
+/// - `IT_TEST_HUD_HOLD=<秒>`：覆蓋 HUD 的停留秒數（截圖用，免得 2.2 秒內來不及抓）。
+/// - `IT_TEST_APPEARANCE=dark|light`：只把這個 App 自己的視窗（選單、HUD）改成深色／淺色，不動系統外觀。
 enum TestHooks {
     private static let env = ProcessInfo.processInfo.environment
     /// 環境變數有設且非空才算數。
@@ -27,6 +30,14 @@ enum TestHooks {
     static let defaultsSuite = "local.instant-transmission.test"
 
     static let dataDirOverride = envPath("IT_DATA_DIR")
+    static let hudHoldOverride: TimeInterval? = envPath("IT_TEST_HUD_HOLD").flatMap { TimeInterval($0) }
+    static let appearanceOverride: NSAppearance? = {
+        switch envPath("IT_TEST_APPEARANCE") {
+        case "dark": return NSAppearance(named: .darkAqua)
+        case "light": return NSAppearance(named: .aqua)
+        default: return nil
+        }
+    }()
     static let engineOverride = envPath("IT_ENGINE")
     static let engineArgs: [String] = (envPath("IT_ENGINE_ARGS") ?? "").split(separator: " ").map(String.init)
     /// 設定要不要存到獨立的 UserDefaults 網域（不碰使用者真的設定）。

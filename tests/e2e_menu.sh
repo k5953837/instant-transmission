@@ -344,11 +344,11 @@ case_m5() {
 
 # ---------- m6 ----------
 case_m6() {
-  local ep locked="" ok=0
+  local ep locked="" ok=0 m6_front_note=""
   screen_locked && locked=1
   ep=$(engine_pid)
   [[ -n $ep ]] || { fail "m6 顯示預覽：找不到引擎"; return; }
-  ((locked)) || { osascript -e 'tell application "Finder" to activate' >/dev/null 2>&1; poll 20 0.1 finder_front || { fail "m6 顯示預覽：Finder 沒有成為最前面的程式"; return; }; }
+  ((locked)) || { osascript -e 'tell application "Finder" to activate' >/dev/null 2>&1; poll 20 0.1 finder_front || echo "NOTE m6：Finder 沒能成為最前面（使用者可能在操作別的程式），只檢查預覽視窗沒有讓前景變成外殼／引擎"; }
   preview_win_gone $ep || { fail "m6 顯示預覽：還沒打開就已經有預覽視窗"; return; }
   menu_click 顯示預覽 || { fail "m6 顯示預覽：點不到「顯示預覽」" "$(cat "$TMP/menu.err")"; return; }
   waitlog "^EVENT preview 1" "$STATUS" 40 && poll 40 0.25 preview_win_up $ep \
@@ -357,15 +357,17 @@ case_m6() {
   if ((locked)); then
   else
     sleep 1
-    finder_front || { fail "m6 顯示預覽：預覽視窗搶走了 Finder 的前景" "前景=$(front_app)"; return; }
+    # 「搶走焦點」＝前景變成 瞬間移動 外殼或它的引擎；前景是別的程式（例如使用者剛好點了 Slack）不算
+    front_is_ours && { fail "m6 顯示預覽：預覽視窗搶走了前景" "前景=$(front_app)"; return; }
+    m6_front_note="；前景是 $(front_app)（不是外殼或引擎）"
   fi
   menu_click 顯示預覽 || { fail "m6 顯示預覽：點不到「顯示預覽」（關）" "$(cat "$TMP/menu.err")"; return; }
   ok=0
   waitlog "^EVENT preview 0" "$STATUS" 40 && [[ "$(menu_mark 顯示預覽)" == "-" && "$(default_of preview)" == false ]] && ok=1
   ((ok)) || { fail "m6 顯示預覽（關）" "引擎確認=$(command grep -c '^EVENT preview 0' "$STATUS") 勾選=$(menu_mark 顯示預覽) defaults=$(default_of preview)"; return; }
   if ! ((locked)) && ! poll 20 0.25 preview_win_gone $ep; then fail "m6 顯示預覽（關）：視窗還在" "視窗數=$(preview_windows $ep)"; return; fi
-  pass "m6 顯示預覽：勾選 → 引擎確認 preview on、引擎行程（pid $ep）出現標題「Instant Transmission (preview)」的視窗、UserDefaults preview=true；取消 → 引擎確認 off、勾選取消、UserDefaults preview=false"
-  # 鎖定時驗不到的兩項獨立成一行 SKIP（不算通過）：Finder 沒被搶前景、關掉預覽後視窗真的消失
+  pass "m6 顯示預覽：勾選 → 引擎確認 preview on、引擎行程（pid $ep）出現標題「Instant Transmission (preview)」的視窗、UserDefaults preview=true；取消 → 引擎確認 off、勾選取消、UserDefaults preview=false${m6_front_note}"
+  # 鎖定時驗不到的兩項獨立成一行 SKIP（不算通過）：前景沒被外殼／引擎搶走、關掉預覽後視窗真的消失
   ((locked)) && skip "m6b 預覽視窗消失／不搶 Finder 前景" "（螢幕鎖定：loginwindow 在最前面；CGWindowList 在鎖定時不更新視窗移除——同一次實測裡 NSWindow orderOut+close 的對照視窗也一直顯示在螢幕上，所以無法判斷是引擎沒關還是清單沒更新；解鎖後重跑）"
 }
 
