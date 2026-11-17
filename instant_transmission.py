@@ -987,11 +987,11 @@ def main() -> int:
     except VcamFailed as e:
         ctl.error("vcam_failed", str(e))
         code = 3
-    except Exception as e:  # noqa: BLE001
+    except Exception:  # noqa: BLE001
         import traceback
 
-        traceback.print_exc()
-        ctl.error("internal", f"引擎內部錯誤：{e}")
+        traceback.print_exc()  # 例外原文只進 stderr（engine.log），給人看的 msg 不放開發者文字
+        ctl.error("internal", "瞬間移動意外停止，詳細內容已寫入記錄檔")
         code = 1
     ctl.emit("bye")
     return code

@@ -161,12 +161,21 @@ final class HUDController {
     }
 
     private static func label(_ text: String, font: NSFont, color: NSColor) -> NSTextField {
+        NSTextField.wrappingLabel(text, font: font, color: color, width: contentWidth, alignment: .center, maxLines: 3)
+    }
+}
+
+extension NSTextField {
+    /// 會換行、不可選取的說明文字（HUD 與選單說明行共用）。wrappingLabelWithString 預設可選取：
+    /// 選單裡滑過會變 I 字游標、點了會反白，所以一律關掉。
+    static func wrappingLabel(_ text: String, font: NSFont, color: NSColor, width: CGFloat,
+                              alignment: NSTextAlignment = .natural, maxLines: Int = 0) -> NSTextField {
         let l = NSTextField(wrappingLabelWithString: text)
         l.font = font
         l.textColor = color
-        l.alignment = .center
-        l.maximumNumberOfLines = 3
-        l.preferredMaxLayoutWidth = contentWidth
+        l.alignment = alignment
+        l.maximumNumberOfLines = maxLines
+        l.preferredMaxLayoutWidth = width
         l.isSelectable = false
         return l
     }

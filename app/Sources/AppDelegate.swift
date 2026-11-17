@@ -38,14 +38,40 @@ var engineLogURL: URL {
     FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/瞬間移動/engine.log")
 }
 
+// MARK: - 共用文案（選單項目標題、錯誤說明、HUD 提示引用同一份，改名只改這裡）
+
+enum Labels {
+    static let restart = "重新開始"
+    static let rebg = "重拍背景"
+    /// 引擎不是自己報了具體原因就結束（崩潰、被殺、內部錯誤）時的說明：不放結束代碼與例外原文（那些只進 NSLog／engine.log）。
+    static let crashShort = "意外停止"
+    static var crashDetail: String {
+        let logPath = (engineLogURL.path as NSString).abbreviatingWithTildeInPath
+        return "按「\(restart)」再試一次。若再發生，請把記錄檔（\(logPath)）提供給開發者"
+    }
+    static let popupHint = "看不到圖示？按 ⌃⌥⌘M 在游標處叫出選單"
+}
+
+// MARK: - 選單自訂 view 的共用尺寸
+
+/// 狀態行與說明行共用的左邊線與寬度：圖示 x=14、文字 x=32（沒有圖示時文字貼 x=14）。
+enum MenuLine {
+    static let iconX: CGFloat = 14
+    static let textX: CGFloat = 32
+    static let minWidth: CGFloat = 240
+    static let trailingPad: CGFloat = 14
+}
+
 // MARK: - 第一行狀態（自訂 view：停用的選單項目會被畫成灰字，狀態要一眼看清楚所以不用）
 
 final class StatusLineView: NSView {
+    private static let height: CGFloat = 28
+    private static let trailingPad: CGFloat = 18   // 狀態文字右邊多留一點（說明行是 MenuLine.trailingPad）
     private let dot = NSImageView()
     private let label = NSTextField(labelWithString: "")
 
     init() {
-        super.init(frame: NSRect(x: 0, y: 0, width: 240, height: 28))
+        super.init(frame: NSRect(x: 0, y: 0, width: MenuLine.minWidth, height: Self.height))
         label.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
         label.textColor = .labelColor
         label.lineBreakMode = .byClipping
@@ -58,10 +84,9 @@ final class StatusLineView: NSView {
         label.stringValue = text
         label.sizeToFit()
         dot.image = dotImage
-        let labelX: CGFloat = 32
-        frame.size = NSSize(width: max(240, labelX + label.frame.width + 18), height: 28)
-        dot.frame = NSRect(x: 14, y: (28 - 12) / 2, width: 12, height: 12)
-        label.setFrameOrigin(NSPoint(x: labelX, y: (28 - label.frame.height) / 2))
+        frame.size = NSSize(width: max(MenuLine.minWidth, MenuLine.textX + label.frame.width + Self.trailingPad), height: Self.height)
+        dot.frame = NSRect(x: MenuLine.iconX, y: (Self.height - 12) / 2, width: 12, height: 12)
+        label.setFrameOrigin(NSPoint(x: MenuLine.textX, y: (Self.height - label.frame.height) / 2))
     }
 }
 
@@ -69,21 +94,17 @@ final class StatusLineView: NSView {
 
 /// 多行、會自動換行的說明文字，可帶左邊的小圖示。用在「錯誤的下一步」與選單最下面的熱鍵提示，
 /// 這兩行都不能點，但一定要讀得清楚，所以不能用停用的 NSMenuItem 來畫。
+/// 輔助使用（AX）讀的是所屬 NSMenuItem 的 title，view 自己不另外設。
 final class NoteLineView: NSView {
     private let icon = NSImageView()
-    private let label = NSTextField(wrappingLabelWithString: "")
-    private let hasIcon: Bool
+    private let label: NSTextField
+    private var shownText = ""
     private static let textWidth: CGFloat = 300
     private static let vPad: CGFloat = 5
 
     init(color: NSColor, symbol: String?) {
-        hasIcon = symbol != nil
-        super.init(frame: NSRect(x: 0, y: 0, width: 240, height: 28))
-        label.font = NSFont.systemFont(ofSize: 13)
-        label.textColor = color
-        label.preferredMaxLayoutWidth = Self.textWidth
-        label.maximumNumberOfLines = 0
-        label.lineBreakMode = .byWordWrapping
+        label = NSTextField.wrappingLabel("", font: NSFont.systemFont(ofSize: 13), color: color, width: Self.textWidth)
+        super.init(frame: NSRect(x: 0, y: 0, width: MenuLine.minWidth, height: 28))
         addSubview(label)
         if let symbol {
             icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
@@ -94,19 +115,19 @@ final class NoteLineView: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     func set(text: String) {
+        guard text != shownText else { return }
+        shownText = text
         label.stringValue = text
-        setAccessibilityLabel(text)
-        // 與 StatusLineView 同一條左邊線：圖示 x=14、文字 x=32（沒有圖示時文字貼 x=14）
-        let textX: CGFloat = hasIcon ? 32 : 14
+        let hasIcon = icon.image != nil
+        let textX = hasIcon ? MenuLine.textX : MenuLine.iconX
         let size = label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: Self.textWidth, height: .greatestFiniteMagnitude))
             ?? NSSize(width: Self.textWidth, height: 17)
-        let w = min(ceil(size.width), Self.textWidth)
         let h = ceil(size.height)
-        frame.size = NSSize(width: max(240, textX + Self.textWidth + 14), height: h + Self.vPad * 2)
+        frame.size = NSSize(width: textX + Self.textWidth + MenuLine.trailingPad, height: h + Self.vPad * 2)
         // view 不翻轉：原點在左下。文字區頂端對齊；圖示對齊第一行
-        label.frame = NSRect(x: textX, y: Self.vPad, width: w, height: h)
+        label.frame = NSRect(x: textX, y: Self.vPad, width: ceil(size.width), height: h)
         if hasIcon {
-            icon.frame = NSRect(x: 14, y: frame.height - Self.vPad - 16, width: 14, height: 14)
+            icon.frame = NSRect(x: MenuLine.iconX, y: frame.height - Self.vPad - 16, width: 14, height: 14)
         }
     }
 }
@@ -223,10 +244,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var noFrames = false
     private var errorShort: String?
     private var errorDetail: String?
-    /// 這一個引擎自己送的致命錯誤訊息（目前只有 internal）；每次啟動重置。bad_command／bg_save_failed 不算。
-    private var exitReason: String?
     /// 背景沒存成功的暫時提示；下一次重拍背景、拍成功或重新啟動時清掉。
     private var bgHint: String?
+    /// 上一次寫進狀態檔的第一行文字（只在變化時記錄）。
+    private var lastRow1: String?
     private var hotKeyRef: EventHotKeyRef?
     private var menuHotKeyRef: EventHotKeyRef?
     private var signalSources: [DispatchSourceSignal] = []
@@ -249,12 +270,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         installTestControl()
         refresh()
 
-        let standby = CommandLine.arguments.dropFirst().contains("--login")
-        if !standby { requestStart() }
+        if !CommandLine.arguments.dropFirst().contains("--login") { requestStart() }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if phase == .standby { requestStart() }
+        // 手動打開 App ＝ 開始輸出（待命與錯誤才會動作，其他階段 requestStart 自己忽略）
+        requestStart()
         return false
     }
 
@@ -393,7 +414,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard phase == .starting(attempt: attempt), engine == nil else { return }
         let (exe, prefixArgs, suffixArgs) = engineExecutable()
         guard FileManager.default.isExecutableFile(atPath: exe.path) else {
-            fail(short: "找不到引擎", detail: "引擎不在 \(exe.path)\n請重新安裝 瞬間移動")
+            NSLog("launch: 找不到引擎 %@", exe.path)
+            fail(short: "無法啟動", detail: "找不到程式檔案。請重新安裝 瞬間移動")
             return
         }
         let fm = FileManager.default
@@ -407,7 +429,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if !fm.fileExists(atPath: engineLogURL.path) { fm.createFile(atPath: engineLogURL.path, contents: nil) }
         guard let log = try? FileHandle(forWritingTo: engineLogURL) else {
-            fail(short: "無法寫入記錄檔", detail: engineLogURL.path)
+            NSLog("launch: 無法寫入記錄檔 %@", engineLogURL.path)
+            fail(short: "無法啟動", detail: "無法建立記錄檔。確認磁碟空間後按「\(Labels.restart)」再試一次")
             return
         }
         _ = try? log.seekToEnd()
@@ -426,7 +449,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         do {
             try e.start(executable: exe, arguments: args, stderrLog: log)
         } catch {
-            fail(short: "無法啟動引擎", detail: error.localizedDescription)
+            NSLog("launch: 無法啟動引擎：%@", error.localizedDescription)
+            fail(short: "無法啟動", detail: "按「\(Labels.restart)」再試一次；再發生的話請重新安裝 瞬間移動")
             return
         }
         engine = e
@@ -463,9 +487,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         engine = nil
         switch phase {
         case .starting, .running:
-            // 沒有先送致命錯誤就結束：原因只取這個引擎自己的致命錯誤，否則顯示結束代碼。
-            let logPath = (engineLogURL.path as NSString).abbreviatingWithTildeInPath
-            fail(short: exitReason ?? "引擎已結束（代碼 \(status)）", detail: "完整記錄：\(logPath)")
+            // 沒有先送致命錯誤就結束（崩潰、被殺、內部錯誤）：結束代碼只進記錄，畫面上是白話說明
+            NSLog("lifecycle: 引擎意外結束（代碼 %d）", status)
+            fail(short: Labels.crashShort, detail: Labels.crashDetail)
         case .error:
             break  // 致命錯誤已經顯示了，引擎只是收尾結束
         case .stopping:
@@ -497,7 +521,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         noFrames = false
         errorShort = nil
         errorDetail = nil
-        exitReason = nil
         bgHint = nil
     }
 
@@ -510,13 +533,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch phase {
         case .running:
             var lines: [(text: String, style: HUDLineStyle)] = [(cameraName ?? "鏡頭", .name)]
-            if needBg { lines.append(("尚未拍背景：⌃⌥⌘M → 重拍背景", .warning)) }
+            if needBg { lines.append(("尚未拍背景：⌃⌥⌘M → \(Labels.rebg)", .warning)) }
             lines.append((Self.hotkeyHint, .hint))
             return HUDContent(dot: .systemGreen, title: "瞬間移動：輸出中", lines: lines, hold: needBg ? 3.2 : 2.2)
         case .error:
             var lines: [(text: String, style: HUDLineStyle)] = []
             if let d = errorDetail { lines.append((d, .secondary)) }
-            lines.append(("⌃⌥⌘M 叫出選單 → 重新開始", .hint))
+            lines.append(("⌃⌥⌘M 叫出選單 → \(Labels.restart)", .hint))
             return HUDContent(dot: .systemRed, title: "瞬間移動：\(errorShort ?? "發生錯誤")", lines: lines, hold: 4)
         default:
             return nil
@@ -575,18 +598,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                  detail: "確認 iPhone 在旁邊，或到 系統設定 → 隱私權與安全性 → 相機 允許 瞬間移動")
         case "vcam_busy":
             fail(short: "虛擬鏡頭被占用",
-                 detail: "虛擬鏡頭正被另一個程式使用（例如另一個開著的瞬間移動、OBS）。關掉它後按「重新開始」")
+                 detail: "虛擬鏡頭正被另一個瞬間移動引擎使用（例如終端機版還開著）。關掉它後按「\(Labels.restart)」")
         case "vcam_failed":
             if phase == .running {
-                // 執行到一半才失敗：引擎自己的 msg 說得最準（例如子程序意外結束），多半是別的程式搶走了虛擬鏡頭。
-                fail(short: msg.isEmpty ? "虛擬鏡頭意外結束" : msg,
-                     detail: "可能有另一個程式搶走了虛擬鏡頭。關掉它後按「重新開始」")
+                // 執行到一半才失敗（例如虛擬鏡頭子程序意外結束）：多半是別的程式搶走了虛擬鏡頭；引擎的原文只進記錄。
+                NSLog("engine vcam_failed (running): %@", msg)
+                fail(short: "虛擬鏡頭意外結束",
+                     detail: "可能有另一個程式搶走了虛擬鏡頭。關掉它後按「\(Labels.restart)」")
             } else {
                 fail(short: "虛擬鏡頭啟動失敗",
-                     detail: "OBS Virtual Camera 開不起來：按「重新開始」再試一次")
+                     detail: "OBS Virtual Camera 開不起來：按「\(Labels.restart)」再試一次")
             }
         case "internal":
-            exitReason = msg  // 引擎隨後會自己結束；結束時當作原因顯示
+            NSLog("engine internal error: %@", msg)  // 引擎隨後會自己結束，engineExited 顯示通用的「意外停止」；細節在 engine.log
         case "no_frames":
             noFrames = true
             refresh()
@@ -595,7 +619,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             refresh()
         case "bg_save_failed":
             countdown = nil  // 倒數已結束；不清掉的話狀態會卡在「倒數 1」、重拍背景永遠停用
-            bgHint = "背景沒存成功：確認磁碟空間後再按「重拍背景」"
+            bgHint = "背景沒存成功：確認磁碟空間後再按「\(Labels.rebg)」"
             refresh()
         case "bad_command":
             NSLog("engine bad_command: %@", msg)  // 外殼自己送錯指令，只留記錄，不打擾使用者
@@ -695,6 +719,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "popup": popUpMenuAtCursor()
         case "cancelmenu": menu.cancelTracking()
         case "quit": quitAction()
+        case "reopen": _ = applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)   // 模擬雙擊／Spotlight 再開一次
         default: NSLog("test: 不認得的控制指令 %@", line)
         }
     }
@@ -718,7 +743,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toggleItem.target = self; toggleItem.action = #selector(toggleAction)
         toggleItem.keyEquivalent = "t"
         toggleItem.keyEquivalentModifierMask = [.control, .option, .command]
-        rebgItem.title = "重拍背景…"
+        rebgItem.title = "\(Labels.rebg)…"
         rebgItem.target = self; rebgItem.action = #selector(rebgAction)
 
         cameraItem.submenu = cameraMenu
@@ -738,8 +763,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         quitItem.keyEquivalent = "q"
         quitItem.target = self; quitItem.action = #selector(quitAction)
         popupHintLine.isEnabled = false
-        popupHintView.set(text: "看不到圖示？按 ⌃⌥⌘M 在游標處叫出選單")
-        popupHintLine.title = "看不到圖示？按 ⌃⌥⌘M 在游標處叫出選單"  // 給輔助使用（AX）讀；畫面由 popupHintView 負責
+        setNote(popupHintLine, popupHintView, Labels.popupHint)
         popupHintLine.view = popupHintView
 
         for it in [statusLine, hintLine, .separator(), startStopItem, toggleItem, rebgItem, .separator(),
@@ -807,12 +831,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: 畫面更新
 
+    /// 狀態點圖示：每種顏色只畫一次（refresh 很頻繁，顏色只有幾種）。
+    private static var dotCache: [NSColor: NSImage] = [:]
     private static func dot(_ color: NSColor) -> NSImage? {
+        if let cached = dotCache[color] { return cached }
         let cfg = NSImage.SymbolConfiguration(pointSize: 9, weight: .regular)
             .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
-        let img = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
-        img?.isTemplate = false
+        guard let img = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: nil)?.withSymbolConfiguration(cfg) else { return nil }
+        img.isTemplate = false
+        dotCache[color] = img
         return img
+    }
+
+    private static let warningIcon = NSImage(systemSymbolName: "exclamationmark.circle.fill", accessibilityDescription: nil)
+    /// 可點的橘色警告行：維持一般選單項目（啟用中的項目 AppKit 會照 attributedTitle 的顏色畫）。
+    private static func warningTitle(_ text: String) -> NSAttributedString {
+        NSAttributedString(string: text, attributes: [
+            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+            .foregroundColor: NSColor.systemOrange,
+        ])
+    }
+
+    /// 說明行：title 給輔助使用（AX）讀，畫面由 view 負責；兩邊一起設才不會不同步。
+    private func setNote(_ item: NSMenuItem, _ view: NoteLineView, _ text: String) {
+        item.title = text
+        view.set(text: text)
     }
 
     /// 鏡頭名稱太長會把選單撐寬：超過 limit 個字就中間截斷成「前…後」（和 HUD 的 .byTruncatingMiddle 同一個意思）。
@@ -845,7 +888,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func hintText() -> (text: String, action: Bool)? {
         if phase == .error, let d = errorDetail { return (d, false) }
         if phase == .running, let h = bgHint { return (h, true) }
-        if phase == .running, needBg { return ("尚未拍背景：點「重拍背景」，倒數時離開畫面", true) }
+        if phase == .running, needBg { return ("尚未拍背景：點「\(Labels.rebg)」，倒數時離開畫面", true) }
         return nil
     }
 
@@ -853,29 +896,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 第一行狀態
         let (text, color) = statusDescription()
         statusLine.title = text  // 給輔助使用（AX）讀；畫面由 statusView 負責
-        TestHooks.log("EVENT row1 \(text)")  // 測試用：等第一行文字變化不必輪詢 AX
+        if text != lastRow1 {
+            lastRow1 = text
+            TestHooks.log("EVENT row1 \(text)")  // 測試用：等第一行文字變化不必輪詢 AX
+        }
         statusView.set(text: text, dotImage: Self.dot(color))
 
         // 提示行：需要拍背景、背景沒存成功、或錯誤的下一步
         if let (hint, hintAction) = hintText() {
+            // hintAction：可點的橘色警告行（一般選單項目）；否則是錯誤的下一步：不能點。
+            // 停用的項目會被畫成灰字（對比太低），改用自訂 view 才能用主要文字色
             hintLine.isHidden = false
             hintLine.isEnabled = hintAction
             hintLine.action = hintAction ? #selector(rebgAction) : nil
-            hintLine.title = hint  // 給輔助使用（AX）讀
-            if hintAction {
-                // 可點的橘色警告行：維持一般選單項目（啟用中的項目 AppKit 會照 attributedTitle 的顏色畫）
-                hintLine.view = nil
-                hintLine.attributedTitle = NSAttributedString(string: hint, attributes: [
-                    .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-                    .foregroundColor: NSColor.systemOrange,
-                ])
-                hintLine.image = NSImage(systemSymbolName: "exclamationmark.circle.fill", accessibilityDescription: nil)
-            } else {
-                // 錯誤的下一步：不能點。停用的項目會被畫成灰字（對比太低），改用自訂 view 才能用主要文字色
-                hintLine.image = nil
-                detailView.set(text: hint)
-                hintLine.view = detailView
-            }
+            if hintAction { hintLine.title = hint } else { setNote(hintLine, detailView, hint) }
+            hintLine.view = hintAction ? nil : detailView
+            hintLine.attributedTitle = hintAction ? Self.warningTitle(hint) : nil  // view 模式要清掉舊的橘色字串，免得輔助使用讀到舊文字
+            hintLine.image = hintAction ? Self.warningIcon : nil
         } else {
             hintLine.isHidden = true
         }
@@ -885,7 +922,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .standby: startStopItem.title = "開始"; startStopItem.isEnabled = true
         case .starting, .running: startStopItem.title = "停止"; startStopItem.isEnabled = true
         case .stopping, .quitting: startStopItem.title = "停止"; startStopItem.isEnabled = false
-        case .error: startStopItem.title = "重新開始"; startStopItem.isEnabled = true
+        case .error: startStopItem.title = Labels.restart; startStopItem.isEnabled = true
         }
         // 消失／出現
         toggleItem.title = isGone ? "出現" : "消失"

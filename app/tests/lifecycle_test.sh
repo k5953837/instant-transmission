@@ -213,8 +213,8 @@ case_f() { # 舊的 bad_command 不能被當成之後引擎被殺的原因
     wait_phase error 5 || fail "f 前置：引擎被殺後沒進入錯誤" "$(status_last)"
     local last ok=0
     last=$(status_last)
-    [[ "$last" != *不認得的指令* && "$last" == *引擎已結束* ]] && ok=1
-    check "f 舊 bad_command 不會出現在後來的結束原因" "$last" [ "$ok" = 1 ]
+    [[ "$last" != *不認得的指令* && "$last" == *意外停止* && "$last" != *代碼* ]] && ok=1
+    check "f 舊 bad_command 不會出現在後來的結束原因（白話說明、沒有結束代碼）" "$last" [ "$ok" = 1 ]
     end_case
 }
 
@@ -224,43 +224,42 @@ case_g() { # 結構：phase 只在 transition(to:) 一處被賦值
     check "g phase 只在一處賦值（transition）" "目前 $n 處" [ "$n" = 1 ]
 }
 
-case_h() { # 執行中收到 vcam_failed：顯示引擎自己的 msg 與「另一個程式搶走」的下一步，不是啟動失敗的文字
+case_h() { # 執行中收到 vcam_failed：顯示白話原因與「另一個程式搶走」的下一步（不放引擎的原文），不是啟動失敗的文字
     new_case h; export MOCK_RUN_FAIL=vcam_failed
     launch_shell
     wait_phase running 8 || fail "h 前置：沒進入執行中" "$(status_last)"
     wait_phase error 8 || fail "h 前置：沒進入錯誤" "$(status_last)"
     local last ok=0
     last=$(status_last)
-    [[ "$last" == *虛擬鏡頭子程序意外結束* && "$last" == *另一個程式搶走了虛擬鏡頭* && "$last" == *"關掉它後按「重新開始」"* \
-        && "$last" != *"OBS Virtual Camera 開不起來"* ]] && ok=1
-    check "h 執行中 vcam_failed：顯示引擎 msg 與搶走虛擬鏡頭的下一步" "$last" [ "$ok" = 1 ]
+    [[ "$last" == *虛擬鏡頭意外結束* && "$last" == *另一個程式搶走了虛擬鏡頭* && "$last" == *"關掉它後按「重新開始」"* \
+        && "$last" != *子程序* && "$last" != *"OBS Virtual Camera 開不起來"* ]] && ok=1
+    check "h 執行中 vcam_failed：白話原因與搶走虛擬鏡頭的下一步（沒有引擎原文）" "$last" [ "$ok" = 1 ]
     end_case
 }
 
-case_i() { # 錯誤（引擎已消失）時選鏡頭：要用新鏡頭重啟引擎，即使選的是跟目前設定相同的「自動」
-    new_case i; export MOCK_FAIL=no_camera MOCK_FAIL_ONCE="$CASE_DIR/failed-once"
+# err_restart <案例名> <控制指令> [額外要出現在 mock 記錄的 pattern]：引擎在 no_camera 錯誤後，送控制指令要讓新引擎啟動並進入執行中
+# （剛好一個引擎、mock 共啟動兩次）；有給 pattern 時，mock 記錄（新引擎的參數）還要符合它。
+err_restart() {
+    local name="$1" cmd="$2" extra="${3:-}" ok=0
+    new_case "$name"; export MOCK_FAIL=no_camera MOCK_FAIL_ONCE="$CASE_DIR/failed-once"
     launch_shell
-    wait_phase error 5 || fail "i 前置：沒進入錯誤" "$(status_last)"
-    ctl "camera auto"
-    local ok=0
+    wait_phase error 5 || fail "$name 前置：沒進入錯誤" "$(status_last)"
+    ctl "$cmd"
     if wait_phase running 12; then
         sleep 1
         [[ "$(phase)" == running && "$(engines)" == 1 && "$(count_lines '^ARGS ' "$MOCK_LOG")" == 2 ]] && ok=1
+        [[ -z "$extra" ]] || grep -q -- "$extra" "$MOCK_LOG" || ok=0
     fi
-    check "i 錯誤時選鏡頭（自動）：引擎重啟並進入執行中" \
+    check "$name 錯誤後「$cmd」：新引擎啟動並進入執行中${extra:+（mock 記錄含 $extra）}" \
         "最後=$(status_last) 引擎數=$(engines) 啟動次數=$(count_lines '^ARGS ' "$MOCK_LOG")" [ "$ok" = 1 ]
     end_case
+}
 
-    new_case i2; export MOCK_FAIL=no_camera MOCK_FAIL_ONCE="$CASE_DIR/failed-once"
-    launch_shell
-    wait_phase error 5 || fail "i2 前置：沒進入錯誤" "$(status_last)"
-    ctl "camera Foo"
-    ok=0
-    if wait_phase running 12; then
-        grep -q -- '--camera-name Foo' "$MOCK_LOG" && ok=1
-    fi
-    check "i2 錯誤時選指定鏡頭：重啟的引擎帶 --camera-name Foo" "最後=$(status_last)" [ "$ok" = 1 ]
-    end_case
+case_i() { # 錯誤（引擎已消失）時選鏡頭：要用新鏡頭重啟引擎，即使選的是跟目前設定相同的「自動」；手動再開 App（reopen）也一樣
+    err_restart i "camera auto"
+    err_restart i2 "camera Foo" '--camera-name Foo'
+    # 手動再開 App（雙擊／Spotlight → applicationShouldHandleReopen）：錯誤時也要重新開始輸出
+    err_restart i3 reopen
 }
 
 case_j() { # IT_DATA_DIR 覆蓋資料夾；IT_ENGINE_ARGS 在沒設 IT_ENGINE 時也要生效（接在標準參數後面）

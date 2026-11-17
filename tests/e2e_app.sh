@@ -66,13 +66,13 @@ case_a() {
   if (( ${items:-0} < 1 )); then fail "a 啟動：選單列沒有圖示（System Events 數到 ${items:-?} 個）"; return; fi
   if ! wait_running 120; then fail "a 啟動：30 秒內沒進入執行中" "$(tail -3 "$STATUS" | tr '\n' ';')"; return; fi
   # 影片裡的手勢會讓畫面消失：等到狀態是 live、且讀回前後沒有狀態變動才取樣，取不到就等下一輪
-  local why="沒有取到穩定的 live 畫面"
+  local why="沒有取到穩定的 live 畫面" rc
   for i in {1..8}; do
     wait_last live 30 || continue
-    if grab_stable live "$TMP/a.jpg"; then
-      if why=$(is_live "$TMP/a.jpg" 2>&1); then ok=1; else why="live 狀態讀回不是真實畫面 $why"; fi
-      break
-    fi
+    readback live "$TMP/a.jpg" 1 grab_stable live; rc=$?
+    ((rc == 2)) && continue   # 讀回時狀態有變動：等下一輪
+    if ((rc == 0)); then ok=1; why=$READBACK_WHY; else why="live 狀態讀回不是真實畫面 $READBACK_WHY"; fi
+    break
   done
   if ((ok)); then UP=1; pass "a 啟動：行程、選單列圖示、執行中、讀回是真實畫面（$why）"
   else UP=1; fail "a 啟動：讀回不是真實畫面" "$why"; fi
@@ -81,14 +81,14 @@ case_a() {
 # ---------- b ----------
 case_b() {
   ((UP)) || { fail "b 真手勢消失：前置失敗（App 沒起來）"; return; }
-  local i base ok=0 why="影片的手勢一直沒觸發消失"
+  local i base ok=0 why="影片的手勢一直沒觸發消失" rc
   for i in {1..3}; do
     base=$(state_count gone)
     wait_count gone $base 45 || break
     sleep 0.3
-    if grab_stable gone "$TMP/b.jpg"; then
-      if why=$(is_green "$TMP/b.jpg" 2>&1); then ok=1
-      else why="消失後讀回不是背景板 $why"; fi
+    readback green "$TMP/b.jpg" 1 grab_stable gone; rc=$?
+    if ((rc != 2)); then
+      if ((rc == 0)); then ok=1; why=$READBACK_WHY; else why="消失後讀回不是背景板 $READBACK_WHY"; fi
       break
     fi
     why="讀回時狀態有變動，沒有穩定的 gone 畫面"
@@ -100,7 +100,7 @@ case_b() {
 # 影片的真手勢會在讀回中途改變狀態，所以 c 不跟 a／b 共用同一次啟動：在 d 之後另開一次 App、--hold 999（手勢偵測實質關閉），
 # 狀態只會被熱鍵改變，不靠任何時間窗。跑完自己收掉（e 會重新啟動）。
 case_c() {
-  local attempt base ok=0 why="" tried="" BGR1 BGR2
+  local attempt base ok=0 why="" tried="" BGR1 BGR2 rc
   # 螢幕鎖定時 loginwindow 是最前面，系統不會把按鍵交給熱鍵（實測：鎖定中連按 6 次 ⌃⌥⌘T，App 沒有任何狀態變化），
   # 按了也是白按：這個案例驗不到，略過（不算通過也不算失敗）。
   if screen_locked; then skip "c 真熱鍵" "（螢幕鎖定：系統不會把按鍵交給熱鍵）"; return; fi
@@ -118,15 +118,19 @@ case_c() {
     hotkey || { why="Finder 沒有成為最前面的程式"; continue; }
     if ! wait_count gone $base 4; then why="按熱鍵後 4 秒內沒有消失"; continue; fi
     sleep 0.3
-    grab_stable gone "$TMP/c1.jpg" || { why="熱鍵消失後讀回時狀態有變動"; continue; }
-    BGR1=$(is_green "$TMP/c1.jpg" 2>&1) || { why="熱鍵消失後讀回不是背景板 $BGR1"; ok=-1; break; }
+    readback green "$TMP/c1.jpg" 1 grab_stable gone; rc=$?
+    ((rc == 2)) && { why="熱鍵消失後讀回時狀態有變動"; continue; }
+    ((rc == 0)) || { why="熱鍵消失後讀回不是背景板 $READBACK_WHY"; ok=-1; break; }
+    BGR1=$READBACK_WHY
     # 再按一次：回來
     base=$(state_count live)
     hotkey || { why="Finder 沒有成為最前面的程式"; continue; }
     if ! wait_count live $base 4; then why="再按熱鍵後 4 秒內沒有回來"; continue; fi
     sleep 0.3
-    grab_stable live "$TMP/c2.jpg" || { why="熱鍵回來後讀回時狀態有變動"; continue; }
-    if ! BGR2=$(is_live "$TMP/c2.jpg" 2>&1); then why="熱鍵回來後讀回不是真實畫面 $BGR2"; ok=-1; break; fi
+    readback live "$TMP/c2.jpg" 1 grab_stable live; rc=$?
+    ((rc == 2)) && { why="熱鍵回來後讀回時狀態有變動"; continue; }
+    ((rc == 0)) || { why="熱鍵回來後讀回不是真實畫面 $READBACK_WHY"; ok=-1; break; }
+    BGR2=$READBACK_WHY
     ok=1; why="消失 $BGR1、回來 $BGR2"; break
   done
   kill_owned_app; wait_all_gone || why="$why（收尾：App／引擎沒收乾淨）"

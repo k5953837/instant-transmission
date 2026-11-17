@@ -3,7 +3,7 @@ import AppKit
 /// 測試專用的外掛點。控制通道等主要功能只有 `IT_TEST_CONTROL=<fifo 路徑>` 有設時才啟用；
 /// 下面列的其他 IT_* 環境變數各自生效。全部都沒設時整個檔案不影響外殼行為。
 ///
-/// - 控制通道：外殼從 FIFO 讀一行一個指令（`start`／`stop`／`toggle`／`camera <名稱|auto>`／`popup`／`cancelmenu`／`quit`），
+/// - 控制通道：外殼從 FIFO 讀一行一個指令（`start`／`stop`／`toggle`／`camera <名稱|auto>`／`popup`／`cancelmenu`／`reopen`／`quit`），
 ///   由 AppDelegate 轉成與選單項目相同的動作方法，這裡只負責讀行、排到主執行緒。
 /// - 狀態檔：`IT_TEST_STATUS=<檔案>` 有設時，每次階段轉換與關鍵事件都附加寫一行（最後一行 PHASE 就是現況）。
 /// - 啟用時外殼不會去結束真正的 OBS、設定改存獨立的 UserDefaults 網域、也略過「已有另一個實例」檢查。

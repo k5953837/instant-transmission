@@ -76,22 +76,6 @@ engine_cmd() { ps -o command= -p "$1" 2>/dev/null; }
 engine_changed_from() { local p; p=$(engine_pid); [[ -n $p && $p != $1 ]]; }
 # 測試網域裡的設定值（字串原樣、布林是 true／false、沒設過就空）。不用 `defaults read`：它會把非 ASCII 字元印成 \uXXXX。
 default_of() { defaults export $TEST_DOMAIN - 2>/dev/null | plutil -extract "$1" raw -o - - 2>/dev/null; }
-# readback <green|live> <out.jpg> <次數>：讀回畫面直到是（green）或不是（live）背景板綠色；每次間隔 0.5 秒
-readback() {
-  local i why
-  for ((i = 0; i < $3; i++)); do
-    # is_green 讀不到圖時回 2：不能把「讀不到」當成 live（真實畫面）
-    if grab "$2"; then
-      if [[ $1 == green ]]; then why=$(is_green "$2" 2>&1) && { READBACK_WHY=$why; return 0; }
-      else why=$(is_live "$2" 2>&1) && { READBACK_WHY=$why; return 0; }; fi
-    else
-      why="讀不到虛擬鏡頭"
-    fi
-    sleep 0.5
-  done
-  READBACK_WHY=${why:-讀不到畫面}
-  return 1
-}
 # 啟動 App、等到執行中（每個「需要乾淨起點」的案例用）
 boot_app() {
   launch_app "$1"

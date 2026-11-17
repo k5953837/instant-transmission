@@ -14,12 +14,14 @@ mkbg() {
     "$1" ${2:-40} ${3:-170} ${4:-40}
 }
 
-# LIVE_STD_MIN：真實畫面的最小「亮度（灰階）標準差」（0～255 尺度）。
+# LIVE_STD_MIN：真實畫面的最小「亮度（灰階）標準差」（0～255 尺度），在縮成 64x36（INTER_AREA）的圖上算。
 # 用灰階算，不是把 BGR 三個通道攤平一起算：後者純色板（例如全洋紅）因為通道之間數值差很大，標準差也很高，會被誤當成有紋理的真實畫面。
-# 真實鏡頭畫面有紋理（家具、人、雜訊），標準差遠大於這個值；OBS Virtual Camera 的待機圖、全黑、純色板都是近乎單色（標準差接近 0），
-# 光看「不是綠色」會把它們誤判成真實畫面。10 是保守值：低於它就一定不是在拍東西。要調就改這一個地方。
-LIVE_STD_MIN=10
-# is_green <jpg>：整張平均色是不是綠色（g>120 且比 b、r 都高 60 以上）；平均色與標準差印到 stderr。
+# 縮圖（省掉整張 1080p 的運算）會平均掉高頻雜訊，所以標準差比原尺寸低。實測（本機，64x36 灰階）：影片真實畫面 46～69、
+# 對比壓到 30% 約 14、壓到 15% 約 7、漸層加邊緣的合成圖 45；純色板／全黑 0、黑畫面加感光雜訊 0.1、全隨機雜訊 2.5（縮圖平均掉了）。
+# 5 落在「近乎單色」（≤ 3）與「對比很低的真實畫面」（≥ 7）之間。要調就改這一個地方。
+LIVE_STD_MIN=5
+# is_green <jpg>：整張平均色是不是綠色（g>120 且比 b、r 都高 60 以上）；平均色（不是綠色時再加亮度標準差）印到 stderr。
+# 先縮成 64x36 再算，亮度標準差只在「不是綠色」時才算。
 # 結束碼：0 綠色；2 讀不到圖（空檔／壞檔）；3 讀得到、不是綠色、而且有紋理（標準差 > LIVE_STD_MIN，真實畫面）；
 #         4 讀得到、不是綠色、但近乎單色（待機圖／黑畫面／其他純色板）；1 保留給 Python 自己出錯（例外、cv2 缺少…），不代表任何畫面判斷。
 # 「是真實畫面」要用 is_live（只認結束碼 3），別用 `! is_green`（讀不到圖、單色待機圖也會被當成真實畫面）。
@@ -28,15 +30,39 @@ is_green() {
 import cv2,sys
 f=cv2.imread(sys.argv[1])
 if f is None: print('讀不到圖', sys.argv[1], file=sys.stderr); sys.exit(2)
-b,g,r=f.reshape(-1,3).mean(0)
-sd=float(cv2.cvtColor(f,cv2.COLOR_BGR2GRAY).std())  # 亮度的空間變化；純色板為 0
-print('BGR mean',[round(b),round(g),round(r)],'luma std',round(sd,1), file=sys.stderr)
-if g>120 and g>b+60 and g>r+60: sys.exit(0)
+s=cv2.resize(f,(64,36),interpolation=cv2.INTER_AREA)
+b,g,r=s.reshape(-1,3).mean(0)
+mean=[round(b),round(g),round(r)]
+if g>120 and g>b+60 and g>r+60: print('BGR mean',mean, file=sys.stderr); sys.exit(0)
+sd=float(cv2.cvtColor(s,cv2.COLOR_BGR2GRAY).std())  # 亮度的空間變化；純色板為 0
+print('BGR mean',mean,'luma std',round(sd,1), file=sys.stderr)
 if sd<=float(sys.argv[2]): print('近乎單色（待機圖／黑畫面？）', file=sys.stderr); sys.exit(4)
 sys.exit(3)" "$1" "$LIVE_STD_MIN"
 }
 # is_live <jpg>：讀得到圖、不是綠色背景板、而且有紋理（真實畫面）才回 0（只認 is_green 的結束碼 3）；平均色與標準差印到 stderr
 is_live() { is_green "$1"; (( $? == 3 )); }
+
+# readback <green|live> <out.jpg> <次數> [讀圖指令…]：讀回畫面直到是（green）或不是（live）背景板綠色；每次間隔 0.5 秒（最後一次之後不睡）。
+# 讀圖指令預設 grab（最後一個參數會是 <out.jpg>），可換成 `grab_stable live` 這類。判斷的說明（平均色與標準差）放在 $READBACK_WHY。
+# 結束碼：0 符合；1 讀得到圖但不符合；2 最後一次連圖都沒讀到（讀圖指令失敗）。
+# is_green 讀不到圖時回 2：不能把「讀不到」當成 live（真實畫面）。
+readback() {
+  local kind=$1 out=$2 tries=$3 i why rc=2
+  local -a grabber=(grab)
+  (( $# > 3 )) && grabber=("${@:4}")
+  for ((i = 0; i < tries; i++)); do
+    if "${grabber[@]}" "$out"; then
+      if [[ $kind == green ]]; then why=$(is_green "$out" 2>&1) && { READBACK_WHY=$why; return 0; }
+      else why=$(is_live "$out" 2>&1) && { READBACK_WHY=$why; return 0; }; fi
+      rc=1
+    else
+      why="讀不到虛擬鏡頭"; rc=2
+    fi
+    (( i + 1 < tries )) && sleep 0.5
+  done
+  READBACK_WHY=${why:-讀不到畫面}
+  return $rc
+}
 
 # poll <tries> <sleep> <cmd...>：最多執行 tries 次 cmd（每次之間睡 sleep 秒），成功回 0、全失敗回 1。
 # 所有「等到某條件」的測試等待都建立在這一個原語上。
