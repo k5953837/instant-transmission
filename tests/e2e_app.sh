@@ -35,7 +35,7 @@ trap 'exit 130' INT TERM   # 被中斷時也要走 EXIT 的清理
 preflight_app
 OWNED=1
 # IT_DATA_DIR 讓外殼改用測試的 UserDefaults 網域：清掉之前（例如中斷的 lifecycle_test）留下的鏡頭／特效／預覽設定
-defaults delete local.instant-transmission.test 2>/dev/null
+reset_test_defaults
 mkdir -p "$DATA"
 # IT_ENGINE_ARGS 以空白切開：影片路徑含空白會被拆壞，改用暫存資料夾裡的無空白連結
 ln -s "$REEL" "$TMP/reel.mp4"

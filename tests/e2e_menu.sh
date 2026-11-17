@@ -18,7 +18,6 @@ REEL=${1:?用法：tests/e2e_menu.sh <reel.mp4>}
 [[ -f $REEL ]] || { echo "找不到影片 $REEL"; exit 2; }
 REEL=${REEL:A}
 LOGIN_PLIST="$HOME/Library/LaunchAgents/local.instant-transmission.plist"
-TEST_DOMAIN="local.instant-transmission.test"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/it-menu.XXXXXX")
 DATA="$TMP/data"
 STATUS="$TMP/status"
@@ -33,7 +32,7 @@ cleanup() {
   kill_owned_app
   # 登入項目 plist 是使用者真實設定的同一個路徑：只刪本測試自己建的（App 已先結束，不會再被它重建）
   ((LOGIN_PLIST_MINE)) && rm -f "$LOGIN_PLIST"
-  defaults delete $TEST_DOMAIN 2>/dev/null
+  reset_test_defaults
   rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -45,7 +44,7 @@ preflight_app
 [[ -e $LOGIN_PLIST ]] && { echo "$LOGIN_PLIST 已存在（使用者自己開的登入項目），先到選單關掉再測"; exit 2; }
 command -v swiftc >/dev/null || { echo "找不到 swiftc（要用它編 tests/winlist.swift，m6 查預覽視窗用）"; exit 2; }
 OWNED=1
-defaults delete $TEST_DOMAIN 2>/dev/null
+reset_test_defaults
 mkdir -p "$DATA"
 ln -s "$REEL" "$TMP/reel.mp4"   # IT_ENGINE_ARGS 以空白切開：影片路徑含空白會被拆壞
 mkbg "$BG" ${=E2E_PLATE_BGR:-40 170 40}

@@ -21,7 +21,6 @@ zmodload zsh/datetime   # $EPOCHREALTIME
 REEL=${1:?用法：tests/e2e_onboarding.sh <reel.mp4>}
 [[ -f $REEL ]] || { echo "找不到影片 $REEL"; exit 2; }
 REEL=${REEL:A}
-TEST_DOMAIN="local.instant-transmission.test"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/it-onb.XXXXXX")
 DATA="$TMP/data"
 STATUS="$TMP/status"
@@ -32,7 +31,7 @@ cleanup() {
   exec 9>&- 2>/dev/null
   ((OWNED)) || { rm -rf "$TMP"; return; }
   kill_owned_app
-  defaults delete $TEST_DOMAIN 2>/dev/null
+  reset_test_defaults
   rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -42,7 +41,7 @@ trap 'exit 130' INT TERM HUP
 preflight_app
 command -v swiftc >/dev/null || { echo "找不到 swiftc（要用它編 tests/winlist.swift，查引導視窗用）"; exit 2; }
 OWNED=1
-defaults delete $TEST_DOMAIN 2>/dev/null
+reset_test_defaults
 mkdir -p "$DATA"
 ln -s "$REEL" "$TMP/reel.mp4"   # IT_ENGINE_ARGS 以空白切開：影片路徑含空白會被拆壞
 mkfifo "$FIFO"

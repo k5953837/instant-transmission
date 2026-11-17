@@ -143,6 +143,9 @@ BUNDLE_ID=${BUNDLE_ID:-local.instant-transmission}
 APP=${APP:-/Applications/瞬間移動.app}
 APP_BIN=${APP_BIN:-$APP/Contents/MacOS/瞬間移動}
 ENGINE_PATH=${ENGINE_PATH:-$APP/Contents/Resources/engine/engine}
+# 測試用 UserDefaults 網域（設了 IT_DATA_DIR 外殼就改用它；onboardingDone、顯示預覽、鏡頭／特效設定會留在裡面）。每次啟動前、清理時都要清掉：reset_test_defaults。
+TEST_DOMAIN="local.instant-transmission.test"
+reset_test_defaults() { defaults delete $TEST_DOMAIN 2>/dev/null; return 0; }
 # bundle_running：任何路徑的同 bundle id App 正在執行（例如 build/瞬間移動.app）。只比對 APP_BIN 不夠：
 # 下面的 System Events 操作是用行程名稱「瞬間移動」找 App，另一份在跑時會點到使用者的那一份（例如點它的「結束」）。
 bundle_running() { [[ "$(osascript -e "application id \"$BUNDLE_ID\" is running" 2>/dev/null)" == true ]]; }
@@ -282,7 +285,7 @@ engine_no_dock_icon() { local t; t=$(app_type "$1"); [[ $t != Foreground ]]; }
 # dock_report <pid>…：印出「pid=類型」給失敗訊息用
 dock_report() { local p; for p in "$@"; do printf 'pid %s=%s ' "$p" "$(app_type "$p")"; done; }
 
-# build_winlist <輸出路徑>：編 tests/winlist.swift（列出某 pid 的視窗：ID／layer／是否在螢幕上／是否與顯示器相交／範圍）
+# build_winlist <輸出路徑>：編 tests/winlist.swift（列出某 pid 的視窗：ID／layer／是否在螢幕上／是否與顯示器相交／範圍；`--items` 列選單列圖示視窗）
 build_winlist() { swiftc -O tests/winlist.swift -o "$1" 2>"$1.err"; }
 
 # ---------- 選單與鍵盤（System Events：只動「瞬間移動」行程；呼叫端要設好 $TMP）----------
