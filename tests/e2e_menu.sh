@@ -8,7 +8,7 @@
 #           E2E_M3_WATCH=<檔案>  m3 改盯這個（必須是不會被重拍改掉的綠色 png）而不是真的 background.png，用來確認 m3 真的會因為「背景檔沒變」而紅。
 # 案例：m1 停止／開始  m2 消失／出現  m3 重拍背景（倒數 5→1、背景檔換成真畫面）  m4 特效切換  m5 鏡頭切換（重啟引擎）
 #       m6 顯示預覽  m7 登入時啟動（LaunchAgent plist）  m8 --login 待命啟動  m9 結束
-# 不碰真的資料夾（IT_DATA_DIR）、真的 UserDefaults 與 OBS Studio；登入項目 plist 只有在測試前不存在時才測，結束時一定刪掉。
+# 不碰真的資料夾（IT_DATA_DIR）、真的 UserDefaults 與 OBS Studio；登入項目 plist 只有在測試前不存在時才測，結束時（含被中斷）只刪「本測試自己建的」那一個。
 # 螢幕鎖定時 AX 選單點擊仍然有效（實測），但 CGWindowList 不會更新「視窗被關掉」：m6 的視窗消失與前景檢查會註明略過。
 cd "${0:A:h}/.."
 source tests/lib.sh
@@ -112,6 +112,7 @@ menu_has() { # 主選單有沒有這個名稱的項目（例如「開始」「�
 }
 
 OWNED=0   # 事前檢查通過後才設 1：檢查沒過（使用者自己的 App／引擎在跑）時，清理絕不能去結束它們
+LOGIN_PLIST_MINE=0   # m7 在「確認 plist 事前不存在」之後、點選單建立它之前設 1：只有本測試建的 plist，清理才會刪
 cleanup() {
   ((OWNED)) || { rm -rf "$TMP"; return; }
   has_app && menu_cancel
@@ -119,12 +120,13 @@ cleanup() {
   scripts/quit_app.sh "$BUNDLE_ID" "$APP_BIN" --kill >/dev/null 2>&1
   # 事前檢查保證測試開始時沒有任何包內引擎，所以現在剩下的都是這次測試留下的
   [[ -n "$(engine_pids)" ]] && engine_pids | xargs kill -9 2>/dev/null
-  rm -f "$LOGIN_PLIST"   # 事前檢查保證測試前沒有：不管 m7 走到哪裡，絕不留下登入項目
+  # 登入項目 plist 是使用者真實設定的同一個路徑：只刪本測試自己建的（App 已先結束，不會再被它重建）
+  ((LOGIN_PLIST_MINE)) && rm -f "$LOGIN_PLIST"
   defaults delete $TEST_DOMAIN 2>/dev/null
   rm -rf "$TMP"
 }
 trap cleanup EXIT
-trap 'exit 130' INT TERM   # 被中斷時也要走 EXIT 的清理
+trap 'exit 130' INT TERM HUP   # 被中斷（含關掉終端機的 HUP）時也要走 EXIT 的清理
 
 # ---------- 事前檢查 ----------
 [[ -d $APP ]] || { echo "沒有安裝 $APP，先跑 scripts/build_app.sh"; exit 2; }
@@ -136,7 +138,7 @@ vcam_locked && { echo "OBS Virtual Camera 正被別的程式使用，先關掉�
   && { echo "OBS Studio 正在執行（App 啟動時會請它結束），先自己關掉再測"; exit 2; }
 # 登入項目 plist 是使用者真的設定（同一個路徑）：已經有就不測，免得測試去關掉使用者開的登入項目
 [[ -e $LOGIN_PLIST ]] && { echo "$LOGIN_PLIST 已存在（使用者自己開的登入項目），先到選單關掉再測"; exit 2; }
-command -v swiftc >/dev/null || { echo "找不到 swiftc（m6 要用它編一個小工具列視窗）"; exit 2; }
+command -v swiftc >/dev/null || { echo "找不到 swiftc（要用它編 tests/winlist.swift，m6 查預覽視窗用）"; exit 2; }
 OWNED=1
 defaults delete $TEST_DOMAIN 2>/dev/null
 mkdir -p "$DATA"
@@ -144,18 +146,9 @@ ln -s "$REEL" "$TMP/reel.mp4"   # IT_ENGINE_ARGS 以空白切開：影片路徑�
 mkbg "$BG" ${=E2E_PLATE_BGR:-40 170 40}
 mkbg "$TMP/plate.png" ${=E2E_PLATE_BGR:-40 170 40}   # 原始背景板，之後拿來對照「背景已換成真畫面」
 
-# 列出符合標題的視窗（擁有者 pid、是否在螢幕上）。CGWindowList 不需要輔助使用權限。
-cat > "$TMP/win.swift" <<'SWIFT'
-import CoreGraphics
-let key = CommandLine.arguments.dropFirst().first ?? ""
-let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as! [[String: Any]]
-for w in list {
-  if let n = w[kCGWindowName as String] as? String, n.contains(key) {
-    print(w[kCGWindowOwnerPID as String]!, (w[kCGWindowIsOnscreen as String] as? Bool ?? false) ? 1 : 0)
-  }
-}
-SWIFT
-swiftc -O "$TMP/win.swift" -o "$TMP/win" 2>"$TMP/swiftc.err" || { echo "swiftc 編譯失敗：$(cat "$TMP/swiftc.err")"; exit 2; }
+# 列出某 pid 的視窗（可依標題過濾）：用共用的 tests/winlist.swift（CGWindowList，不需要輔助使用權限）。
+WINLIST="$TMP/winlist"   # lib.sh 的 app_wins／menu_cancel 也用它
+build_winlist "$WINLIST" || { echo "swiftc 編 winlist 失敗：$(cat "$WINLIST.err")"; exit 2; }
 
 # ---------- 小工具 ----------
 # launch_app <標籤> [App 參數…]：用 LaunchServices 開（與使用者雙擊相同）；$STATUS 每次啟動換一個新檔
@@ -205,8 +198,8 @@ import cv2,sys,numpy as np
 r=lambda p: cv2.resize(cv2.imread(p),(64,36),interpolation=cv2.INTER_AREA).astype(float)
 print(round(float(np.abs(r(sys.argv[1])-r(sys.argv[2])).mean()),1))" "$1" "$2"
 }
-# 預覽視窗：印出屬於 pid $1 的 Instant Transmission 預覽視窗數
-preview_windows() { "$TMP/win" "Instant Transmission (preview)" | awk -v p="$1" '$1==p' | wc -l | tr -d ' '; }
+# 預覽視窗：印出屬於 pid $1、標題含 "Instant Transmission (preview)"、而且在螢幕上（第 3 欄 onscreen=1）的視窗數
+preview_windows() { app_wins "$1" "Instant Transmission (preview)" | awk '$3 == 1' | wc -l | tr -d ' '; }
 preview_win_up() { (( $(preview_windows "$1") > 0 )); }
 preview_win_gone() { (( $(preview_windows "$1") == 0 )); }
 
@@ -344,7 +337,7 @@ case_m5() {
 
 # ---------- m6 ----------
 case_m6() {
-  local ep locked="" ok=0 m6_front_note=""
+  local ep locked="" ok=0 m6_front_note="" fo
   screen_locked && locked=1
   ep=$(engine_pid)
   [[ -n $ep ]] || { fail "m6 顯示預覽：找不到引擎"; return; }
@@ -358,15 +351,24 @@ case_m6() {
   else
     sleep 1
     # 「搶走焦點」＝前景變成 瞬間移動 外殼或它的引擎；前景是別的程式（例如使用者剛好點了 Slack）不算
-    front_is_ours && { fail "m6 顯示預覽：預覽視窗搶走了前景" "前景=$(front_app)"; return; }
+    # front_is_ours：0 是我們的、1 不是、2 查不到前景——查不到不能當成「沒搶走」，當 FAIL
+    front_is_ours; fo=$?
+    ((fo == 2)) && { fail "m6 顯示預覽：查不到最前面的程式（System Events 沒回 pid），無法判斷預覽視窗有沒有搶走前景"; return; }
+    ((fo == 0)) && { fail "m6 顯示預覽：預覽視窗搶走了前景" "前景=$(front_app)"; return; }
     m6_front_note="；前景是 $(front_app)（不是外殼或引擎）"
   fi
+  # 預覽視窗開著：外殼與引擎都不能在 Dock 出現圖示（引擎的 OpenCV 視窗預設會把它變成一般 App，要靠 _make_accessory 改回來）
+  local sp; sp=$(app_pids | head -1)
+  poll 20 0.25 no_dock_icon $ep && no_dock_icon $sp \
+    || { fail "m6 顯示預覽（開）：Dock 出現了圖示（Foreground＝有圖示）" "$(dock_report $sp $ep)"; return; }
   menu_click 顯示預覽 || { fail "m6 顯示預覽：點不到「顯示預覽」（關）" "$(cat "$TMP/menu.err")"; return; }
   ok=0
   waitlog "^EVENT preview 0" "$STATUS" 40 && [[ "$(menu_mark 顯示預覽)" == "-" && "$(default_of preview)" == false ]] && ok=1
   ((ok)) || { fail "m6 顯示預覽（關）" "引擎確認=$(command grep -c '^EVENT preview 0' "$STATUS") 勾選=$(menu_mark 顯示預覽) defaults=$(default_of preview)"; return; }
   if ! ((locked)) && ! poll 20 0.25 preview_win_gone $ep; then fail "m6 顯示預覽（關）：視窗還在" "視窗數=$(preview_windows $ep)"; return; fi
-  pass "m6 顯示預覽：勾選 → 引擎確認 preview on、引擎行程（pid $ep）出現標題「Instant Transmission (preview)」的視窗、UserDefaults preview=true；取消 → 引擎確認 off、勾選取消、UserDefaults preview=false${m6_front_note}"
+  # 預覽關掉之後也一樣：沒有 Dock 圖示（引擎行程還在、只是視窗關了）
+  no_dock_icon $ep && no_dock_icon $sp || { fail "m6 顯示預覽（關）：Dock 出現了圖示" "$(dock_report $sp $ep)"; return; }
+  pass "m6 顯示預覽：勾選 → 引擎確認 preview on、引擎行程（pid $ep）出現標題「Instant Transmission (preview)」的視窗、UserDefaults preview=true；取消 → 引擎確認 off、勾選取消、UserDefaults preview=false；開與關之後外殼（pid $sp）與引擎（pid $ep）都沒有 Dock 圖示（$(dock_report $sp $ep)）${m6_front_note}"
   # 鎖定時驗不到的兩項獨立成一行 SKIP（不算通過）：前景沒被外殼／引擎搶走、關掉預覽後視窗真的消失
   ((locked)) && skip "m6b 預覽視窗消失／不搶 Finder 前景" "（螢幕鎖定：loginwindow 在最前面；CGWindowList 在鎖定時不更新視窗移除——同一次實測裡 NSWindow orderOut+close 的對照視窗也一直顯示在螢幕上，所以無法判斷是引擎沒關還是清單沒更新；解鎖後重跑）"
 }
@@ -374,7 +376,12 @@ case_m6() {
 # ---------- m7 ----------
 case_m7() {
   local ok=0 j
+  # 注意：啟用登入項目時，macOS 可能跳出「已加入背景項目」（Background item added）通知——這是預期的，不用處理；
+  # 它是因為測試真的在 ~/Library/LaunchAgents 建了 plist（結束前一定會刪掉）。
+  # 事前 plist 不可能存在（事前檢查拒絕執行），這裡再確認一次；確認後才設「這個 plist 是本測試建的」的記號，清理（含中斷）只刪有記號的
+  [[ ! -e $LOGIN_PLIST ]] || { fail "m7 登入時啟動：plist 事前就存在（不是本測試建的，不碰它）" "$LOGIN_PLIST"; return; }
   [[ "$(menu_mark 登入時啟動)" == "-" ]] || { fail "m7 登入時啟動：事前就已勾選或讀不到項目" "勾選=$(menu_mark 登入時啟動)"; return; }
+  LOGIN_PLIST_MINE=1   # 要在點選單「之前」設：點下去 plist 就可能出現，之後任何一步被中斷都要能清掉
   menu_click 登入時啟動 || { fail "m7 登入時啟動：點不到" "$(cat "$TMP/menu.err")"; return; }
   poll 20 0.25 test -f "$LOGIN_PLIST" || { fail "m7 登入時啟動：點了之後沒有 plist"; return; }
   plutil -lint "$LOGIN_PLIST" >/dev/null || { fail "m7 登入時啟動：plist 沒過 plutil -lint" "$(plutil -lint "$LOGIN_PLIST")"; return; }
@@ -384,6 +391,8 @@ case_m7() {
   [[ "$(menu_mark 登入時啟動)" == "✓" ]] || { fail "m7 登入時啟動：plist 有了但選單沒打勾"; return; }
   menu_click 登入時啟動 || { fail "m7 登入時啟動：點不到（取消）" "$(cat "$TMP/menu.err")"; return; }
   poll 20 0.25 test ! -e "$LOGIN_PLIST" && [[ "$(menu_mark 登入時啟動)" == "-" ]] && ok=1
+  # 選單已經把自己建的 plist 刪掉了：記號清掉，之後清理就不會去碰這個路徑（萬一使用者此刻自己建了一個）
+  [[ ! -e $LOGIN_PLIST ]] && LOGIN_PLIST_MINE=0
   ((ok)) && pass "m7 登入時啟動：勾選 → $LOGIN_PLIST 出現、plutil -lint OK、ProgramArguments=[$APP_BIN, --login]、RunAtLoad=true、選單打勾；取消 → plist 刪除、勾選取消" \
          || fail "m7 登入時啟動：取消後 plist 還在或仍打勾" "$(ls -la "$LOGIN_PLIST" 2>&1)"
 }

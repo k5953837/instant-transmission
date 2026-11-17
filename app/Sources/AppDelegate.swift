@@ -256,7 +256,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if menuOpen { menu.cancelTracking(); return }
         guard phase != .quitting else { return }
         TestHooks.log("EVENT popup")
-        refresh()   // 第一行狀態先更新再顯示
+        // 這個 refresh() 不能拿掉：menuOrigin() 要用 menu.size 算位置，而選單大小要等狀態列／提示行更新後才對；
+        // menuWillOpen 的 refresh 發生在 popUp 之後，趕不上算位置。
+        refresh()
         menu.popUp(positioning: nil, at: menuOrigin(), in: nil)
     }
 
@@ -688,8 +690,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         quitItem.target = self; quitItem.action = #selector(quitAction)
         popupHintLine.isEnabled = false
         popupHintLine.attributedTitle = NSAttributedString(string: "看不到圖示？按 ⌃⌥⌘M 在游標處叫出選單", attributes: [
-            .font: NSFont.systemFont(ofSize: 12),
-            .foregroundColor: NSColor.secondaryLabelColor,
+            .font: NSFont.systemFont(ofSize: 13),
+            .foregroundColor: NSColor.labelColor.withAlphaComponent(0.7),  // 停用的選單項目本來就偏灰，深色模式下次要色 + 12pt 幾乎看不到
         ])
 
         for it in [statusLine, hintLine, .separator(), startStopItem, toggleItem, rebgItem, .separator(),
@@ -708,7 +710,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuDidClose(_ menu: NSMenu) {
-        if menu === self.menu { menuOpen = false }
+        if menu === self.menu {
+            menuOpen = false
+            TestHooks.log("EVENT menu_closed")   // 測試用：確認選單真的收起來了（沒設 IT_TEST_STATUS 時不做事）
+        }
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -762,6 +767,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return img
     }
 
+    /// 鏡頭名稱太長會把選單撐寬：超過 limit 個字就中間截斷成「前…後」（和 HUD 的 .byTruncatingMiddle 同一個意思）。
+    static func middleTruncated(_ s: String, limit: Int = 40) -> String {
+        guard s.count > limit else { return s }
+        let head = limit / 2, tail = limit - 1 - head   // 前 head 個字 + 「…」+ 後 tail 個字，合計 limit
+        return String(s.prefix(head)) + "…" + String(s.suffix(tail))
+    }
+
     private func statusDescription() -> (text: String, color: NSColor) {
         switch phase {
         case .standby: return ("待命中", .systemGray)
@@ -776,7 +788,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case "gone": return ("已消失（Meet 只看得到背景）", .systemOrange)
             case "vanishing": return ("消失中…", .systemOrange)
             case "returning": return ("出現中…", .systemGreen)
-            default: return ("輸出中：\(cameraName ?? "鏡頭")", .systemGreen)
+            default: return ("輸出中：\(Self.middleTruncated(cameraName ?? "鏡頭"))", .systemGreen)
             }
         }
     }
@@ -802,7 +814,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             hintLine.action = hintAction ? #selector(rebgAction) : nil
             hintLine.attributedTitle = NSAttributedString(string: hint, attributes: [
                 .font: NSFont.systemFont(ofSize: 13, weight: hintAction ? .semibold : .regular),
-                .foregroundColor: hintAction ? NSColor.systemOrange : NSColor.secondaryLabelColor,
+                .foregroundColor: hintAction ? NSColor.systemOrange : NSColor.labelColor,  // 錯誤的下一步要看得清楚，深色模式下不用次要色
             ])
             let sym = hintAction ? "exclamationmark.circle.fill" : "info.circle"
             hintLine.image = NSImage(systemSymbolName: sym, accessibilityDescription: nil)

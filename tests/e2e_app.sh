@@ -4,7 +4,7 @@
 # 用法：tests/e2e_app.sh <reel.mp4>      （先跑 scripts/build_app.sh；測試期間不要用 OBS Virtual Camera）
 # 環境變數：E2E_PLATE_BGR="b g r"  背景板顏色（預設綠色 "40 170 40"）；故意設成非綠色可看 b／c 變紅。
 # 案例：a 啟動／選單列圖示／實際輸出  b 真手勢消失  c 真熱鍵切換（螢幕鎖定時 SKIP）  d 選單「結束」  e 外殼被 kill -9
-#       g 啟動提示（HUD）＋真熱鍵 ⌃⌥⌘M 在游標處叫出選單（螢幕鎖定時 SKIP；在 f 之前跑，讓 f 的記錄檔檢查涵蓋它）  f 記錄檔乾淨
+#       g 啟動提示（HUD）＋真熱鍵 ⌃⌥⌘M 在游標處叫出選單＋選單開著時請 App 結束（螢幕鎖定時 SKIP；在 f 之前跑，讓 f 的記錄檔檢查涵蓋它）  f 記錄檔乾淨
 # 不碰真的資料夾（IT_DATA_DIR）與登入項目；結束時收掉自己開的 App 與引擎、刪暫存。
 cd "${0:A:h}/.."
 source tests/lib.sh
@@ -55,7 +55,8 @@ ln -s "$REEL" "$TMP/reel.mp4"
 mkbg "$DATA/background.png" ${=E2E_PLATE_BGR:-40 170 40}
 LOG_OFFSET=$(stat -f %z "$REAL_LOG" 2>/dev/null || echo 0)
 
-build_winlist "$TMP/winlist" || { echo "swiftc 編 winlist 失敗：$(cat "$TMP/winlist.err")"; exit 2; }
+WINLIST="$TMP/winlist"   # lib.sh 的 app_wins／menu_win／menu_cancel 都用它
+build_winlist "$WINLIST" || { echo "swiftc 編 winlist 失敗：$(cat "$WINLIST.err")"; exit 2; }
 
 # ---------- 小工具 ----------
 launch_app() { # 用 LaunchServices 開（與使用者雙擊相同）；$STATUS 每次啟動換一個新檔
@@ -191,14 +192,11 @@ case_f() {
 }
 
 # ---------- g ----------
-# HUD：啟動後 ready 時顯示、不搶前景；⌃⌥⌘M：真的按鍵 → 選單出現在螢幕上（CGWindowList：layer >= 100 且與顯示器相交）→ Esc 關掉。
+# HUD：啟動後 ready 時顯示、不搶前景；⌃⌥⌘M：真的按鍵 → 選單出現在螢幕上（CGWindowList：layer >= 100 且與顯示器相交）→ Esc 關掉；
+# 再叫出一次選單、不關它，直接 scripts/quit_app.sh：選單開著時 Apple Event 的 quit 不會被處理（選單追蹤迴圈），quit_app.sh 2 秒後改送 SIGTERM，
+# applicationShouldTerminate 的 cancelTracking 要能把開著的選單收掉，App 在 6 秒內結束。
 # 選單列圖示可能被擠出螢幕（使用者的真實情況），所以這裡驗的是「熱鍵叫出的選單」而不是圖示。
-app_wins() { "$TMP/winlist" "$1"; }   # 每行：id layer onscreen ondisplay x y w h
-# menu_win <pid>：印出第一個在螢幕上、與顯示器相交的 layer >= 100 視窗（選單）；沒有就回 1
-menu_win() { app_wins "$1" | awk '$2 >= 100 && $3 == 1 && $4 == 1 {print; found = 1; exit} END {exit !found}'; }
-hud_win() { app_wins "$1" | awk '$2 == 25 && $3 == 1 && $4 == 1 && $7 >= 200 {found = 1} END {exit !found}'; }
-menu_win_up() { menu_win "$1" >/dev/null; }
-no_menu_win() { ! menu_win "$1" >/dev/null; }
+# 視窗查詢（app_wins／menu_win／hud_win／menu_win_up／no_menu_win）在 lib.sh，靠 $WINLIST。
 popup_count() { count_lines "^EVENT popup" "$STATUS"; }
 popup_above() { (( $(popup_count) > $1 )); }
 case_g() {
@@ -206,7 +204,7 @@ case_g() {
   LAUNCH_ENV=(--env IT_TEST_HUD_HOLD=8)
   launch_app g
   LAUNCH_ENV=()
-  local pid why="" front_note="" win base
+  local pid why="" front_note="" dock_note="" win base fo q_rc q_t0 q_dt
   poll 120 0.25 has_app; pid=$(app_pids | head -1)
   if [[ -z $pid ]]; then fail "g 啟動：App 行程沒出現"; return; fi
   # 引擎要好幾秒才 ready：趁這段時間把 Finder 放到最前面，之後檢查 HUD 沒有把前景搶走
@@ -216,8 +214,14 @@ case_g() {
   local hud; hud=$(command grep '^EVENT hud ' "$STATUS" | head -1)
   [[ $hud == *"⌃⌥⌘T"* && $hud == *"⌃⌥⌘M"* ]] || { fail "g HUD：內容少了熱鍵提示" "$hud"; return; }
   poll 20 0.25 hud_win $pid || { fail "g HUD：沒有在螢幕上看到 HUD 視窗（layer 25、與顯示器相交）" "$(app_wins $pid | tr '\n' ';')"; return; }
+  # HUD 顯示中：外殼不能在 Dock 出現圖示（LSUIElement；引擎此時還沒開過視窗，沒有預覽）
+  dock_note=$(dock_report $pid)   # 先記下來：pass 訊息組好時外殼早就結束了，到時查不到類型
+  no_dock_icon $pid || { fail "g HUD：HUD 顯示時外殼出現 Dock 圖示" "$dock_note"; return; }
   # 搶焦點＝前景變成外殼或引擎；使用者自己切到別的程式不算
-  if front_is_ours; then fail "g HUD：HUD 出現後前景變成外殼／引擎" "前景=$(front_app)"; return; fi
+  # front_is_ours：0 是我們的、1 不是、2 查不到前景——查不到不能當成「沒搶走」，當 FAIL
+  front_is_ours; fo=$?
+  if ((fo == 2)); then fail "g HUD：查不到最前面的程式（System Events 沒回 pid），無法判斷有沒有搶走前景"; return; fi
+  if ((fo == 0)); then fail "g HUD：HUD 出現後前景變成外殼／引擎" "前景=$(front_app)"; return; fi
   finder_front && front_note="前景仍是 Finder" || front_note="前景是 $(front_app)（不是外殼或引擎）"
   # ⌃⌥⌘M：Finder 在最前面時真的按鍵
   osascript -e 'tell application "Finder" to activate' >/dev/null 2>&1
@@ -232,8 +236,24 @@ case_g() {
   # Esc 關掉選單
   osascript -e 'tell application "System Events" to key code 53' >/dev/null 2>&1
   if ! poll 20 0.25 no_menu_win $pid; then fail "g Esc：選單沒有關" "$(app_wins $pid | tr '\n' ';')"; menu_cancel; return; fi
-  scripts/quit_app.sh "$BUNDLE_ID" "$APP_BIN" >/dev/null 2>&1
-  pass "g HUD 與 ⌃⌥⌘M：ready 後 EVENT hud「${hud#EVENT hud }」、HUD 視窗在螢幕上、焦點沒被搶（$front_note）；按 ⌃⌥⌘M → EVENT popup、選單視窗在螢幕上（id/layer/onscreen/ondisplay/x/y/w/h = $win）；Esc → 選單關閉"
+  # 選單開著時結束：再叫出一次 ⌃⌥⌘M 選單、不關它，直接請 App 結束。
+  # applicationShouldTerminate 會 cancelTracking 把選單收掉；沒收的話 popUp 卡住 run loop，App 結束不了。
+  base=$(popup_count)
+  osascript -e 'tell application "System Events" to key code 46 using {control down, option down, command down}' 2>"$TMP/g.err" \
+    || { fail "g 選單開著時結束：第二次 ⌃⌥⌘M 按鍵送不出去" "$(cat "$TMP/g.err")"; return; }
+  if ! poll 20 0.25 popup_above $base; then fail "g 選單開著時結束：第二次按鍵後 5 秒內沒有 EVENT popup" "$(tail -3 "$STATUS" | tr '\n' ';')"; return; fi
+  if ! poll 20 0.25 menu_win_up $pid; then fail "g 選單開著時結束：EVENT popup 了，但螢幕上沒有選單視窗" "$(app_wins $pid | tr '\n' ';')"; menu_cancel; return; fi
+  q_t0=$EPOCHREALTIME
+  scripts/quit_app.sh "$BUNDLE_ID" "$APP_BIN" >"$TMP/g-quit.out" 2>&1; q_rc=$?
+  q_dt=$(( EPOCHREALTIME - q_t0 ))
+  # quit_app.sh 先送 Apple Event、2 秒沒結束就改送 SIGTERM（選單開著時 Apple Event 的 quit 會被擋住，實測走的就是 SIGTERM 這條）：
+  # 上限 6 秒＝2 秒等待＋SIGTERM 後的結束流程；若 SIGTERM 這條也卡住（cancelTracking 沒收掉選單），會超過上限或 quit_app.sh 回非 0
+  if ((q_rc != 0)); then fail "g 選單開著時結束：quit_app.sh 結束碼 $q_rc（沒結束）" "$(tail -3 "$TMP/g-quit.out" | tr '\n' ';')"; return; fi
+  if (( q_dt > 6 )); then fail "g 選單開著時結束：花了 $(printf %.1f $q_dt) 秒（上限 6）" "$(tail -3 "$TMP/g-quit.out" | tr '\n' ';')"; return; fi
+  if ! { poll 40 0.2 no_app && poll 40 0.2 no_engine && poll 40 0.2 lock_free; }; then
+    fail "g 選單開著時結束：quit_app.sh 回報結束了，但 App／引擎／虛擬鏡頭鎖沒收乾淨" "App=$(app_pids | tr '\n' ' ') 引擎=$(engine_pids | tr '\n' ' ') 鎖=$(vcam_locked && echo 持有 || echo 空閒)"; return
+  fi
+  pass "g HUD 與 ⌃⌥⌘M：ready 後 EVENT hud「${hud#EVENT hud }」、HUD 視窗在螢幕上、焦點沒被搶（$front_note）、外殼沒有 Dock 圖示（$dock_note）；按 ⌃⌥⌘M → EVENT popup、選單視窗在螢幕上（id/layer/onscreen/ondisplay/x/y/w/h = $win）；Esc → 選單關閉；選單開著時 quit_app.sh 在 $(printf %.1f $q_dt) 秒內結束（上限 6 秒；Apple Event 被選單擋住，2 秒後 SIGTERM 收掉）、App／引擎／鎖都收乾淨"
 }
 
 case_a; case_b; case_c; case_d; case_e; case_g; case_f

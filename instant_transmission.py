@@ -651,6 +651,9 @@ def _install_usr1(remote_toggle) -> None:
     在 com.apple.cmio.portraitblur.pteffect_init 佇列上初始化）會對「整個行程」呼叫
     sigaction(SIGUSR1/SIGUSR2, SIG_IGN)，把我們的處理常式蓋掉（Python 的 signal.getsignal 看不出來，
     因為它回報的是 Python 這層記的值）。實測 SIGTERM／SIGHUP／SIGINT 沒被動到，iPhone（接續互通）鏡頭也不會。
+
+    只有 CLI 模式（ctl is None）才重複呼叫：控制模式（App 內的引擎）只在啟動時裝一次，之後不再重裝——
+    那個 VFX 框架很可能自己也會對行程送 SIGUSR1，重裝後處理常式會被它誤觸發，通話中突然消失；App 走 stdin 控制，用不到這個訊號。
     """
     signal.signal(signal.SIGUSR1, lambda *_: remote_toggle.__setitem__(0, True))
 
@@ -673,7 +676,8 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
                 raise NoCamera(f"讀不到影片檔 {args.video_file}")
         else:
             cap, first = open_camera(args.camera_name, args.width, args.height)
-            _install_usr1(remote_toggle)  # 鏡頭一開，系統特效可能已經把 SIGUSR1 設成忽略
+            if ctl is None:  # 只有 CLI 才補裝：控制模式由外殼走 stdin 控制，不再碰 SIGUSR1（見 _install_usr1）
+                _install_usr1(remote_toggle)  # 鏡頭一開，系統特效可能已經把 SIGUSR1 設成忽略
         print(f"📷 使用鏡頭：{cap.name}（pid {os.getpid()}）")
         H, W = first.shape[:2]
         if (W, H) != (args.width, args.height):
@@ -729,9 +733,11 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
         usr1_at = last_alive
         while True:
             now = time.time()
-            if now - usr1_at >= 0.5:
-                # 系統特效是鏡頭出畫面「之後」才非同步蓋掉 SIGUSR1，只在開鏡頭後裝一次不夠；
+            if ctl is None and now - usr1_at >= 0.5:
+                # 只在 CLI 模式：系統特效是鏡頭出畫面「之後」才非同步蓋掉 SIGUSR1，只在開鏡頭後裝一次不夠；
                 # 定時重新宣告，最壞只會漏掉蓋掉後 0.5 秒內的訊號（sigaction 幾乎沒成本）。
+                # 控制模式不做：蓋掉 SIGUSR1 的 VFX 框架很可能自己也會在內部對行程送這個訊號，
+                # 重新裝回處理常式會讓它變成「假的消失指令」，在視訊通話中途誤觸發；外殼改用 stdin 控制，不需要這個訊號。
                 usr1_at = now
                 _install_usr1(remote_toggle)
             if ctl:

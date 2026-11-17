@@ -43,8 +43,8 @@ final class HUDController {
     func show(_ content: HUDContent) {
         dismiss()
         let p = makePanel(content)
+        guard position(p) else { return }   // 一個螢幕都沒有（例如剛拔掉所有顯示器）：不顯示，也不留下 panel
         panel = p
-        position(p)
         p.alphaValue = 1
         p.orderFrontRegardless()   // 不啟動 App、不搶 key
         let hold = TestHooks.hudHoldOverride ?? content.hold
@@ -76,11 +76,13 @@ final class HUDController {
         })
     }
 
-    private func position(_ p: NSPanel) {
+    /// 把面板放到滑鼠所在螢幕的正中央；找不到任何螢幕時回傳 false（呼叫端就不顯示，與 AppDelegate.menuOrigin 的處理一致）。
+    private func position(_ p: NSPanel) -> Bool {
         let mouse = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main ?? NSScreen.screens[0]
+        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main ?? NSScreen.screens.first else { return false }
         let f = screen.frame
         p.setFrameOrigin(NSPoint(x: f.midX - p.frame.width / 2, y: f.midY - p.frame.height / 2))
+        return true
     }
 
     private func makePanel(_ c: HUDContent) -> HUDPanel {
@@ -125,7 +127,7 @@ final class HUDController {
                 l.lineBreakMode = .byTruncatingMiddle
                 rows.append(l)
             case .secondary:
-                rows.append(Self.label(line.text, font: .systemFont(ofSize: 14), color: .secondaryLabelColor))
+                rows.append(Self.label(line.text, font: .systemFont(ofSize: 14), color: .labelColor))  // 錯誤下一步：主要色，深色模式才看得清楚
             case .hint:
                 rows.append(Self.label(line.text, font: .systemFont(ofSize: 12), color: .secondaryLabelColor))
             case .warning:

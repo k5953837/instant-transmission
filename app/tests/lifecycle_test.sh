@@ -295,13 +295,17 @@ case_k() { # 啟動提示（HUD）與 ⌃⌥⌘M 選單：ready 後出現 HUD、
     ctl popup
     check "k2 FIFO popup → EVENT popup" "$(tail -3 "$STATUS")" waitlog '^EVENT popup' "$STATUS" 20
     ctl popup                                   # 選單開著時再按一次＝收起來，不會開第二個
-    sleep 0.5
+    # 先確認選單真的是被第二次 popup 收起來的（menuDidClose 寫的 EVENT menu_closed），之後才送 cancelmenu；
+    # 否則 cancelmenu 會把「第二次 popup 沒收起來」的 bug 蓋掉。cancelmenu 只當保險，免得前面失敗時選單一直開著。
+    local closed=0
+    waitlog '^EVENT menu_closed' "$STATUS" 20 && closed=1
     ctl cancelmenu
     sleep 0.3
     ok=0
-    [[ "$(count_lines '^EVENT popup' "$STATUS")" == 1 && "$(phase)" == running ]] && ok=1
-    check "k3 選單開著再按一次是收起來（只記一次 popup）、外殼仍在執行中" \
-        "popup 次數=$(count_lines '^EVENT popup' "$STATUS") 階段=$(phase)" [ "$ok" = 1 ]
+    [[ "$closed" == 1 && "$(count_lines '^EVENT popup' "$STATUS")" == 1 \
+        && "$(count_lines '^EVENT menu_closed' "$STATUS")" == 1 && "$(phase)" == running ]] && ok=1
+    check "k3 選單開著再按一次是收起來（先看到 menu_closed、才送 cancelmenu；只記一次 popup）、外殼仍在執行中" \
+        "menu_closed（cancelmenu 之前）=$closed popup 次數=$(count_lines '^EVENT popup' "$STATUS") menu_closed 次數=$(count_lines '^EVENT menu_closed' "$STATUS") 階段=$(phase)" [ "$ok" = 1 ]
     end_case
 
     new_case k2

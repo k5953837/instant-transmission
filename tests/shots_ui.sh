@@ -41,7 +41,8 @@ vcam_locked && { echo "OBS Virtual Camera 正被別的程式使用"; exit 2; }
 [[ "$(osascript -e 'application id "com.obsproject.obs-studio" is running' 2>/dev/null)" == true ]] && { echo "OBS Studio 正在執行（App 啟動時會請它結束）"; exit 2; }
 screen_locked && { echo "螢幕鎖定中，沒辦法截圖"; exit 2; }
 swift -e 'import CoreGraphics; exit(CGPreflightScreenCaptureAccess() ? 0 : 1)' 2>/dev/null || { echo "沒有螢幕錄製權限，無法用 screencapture -l 截視窗"; exit 2; }
-build_winlist "$TMP/winlist" || { echo "swiftc 編 winlist 失敗：$(cat "$TMP/winlist.err")"; exit 2; }
+WINLIST="$TMP/winlist"   # lib.sh 的 menu_cancel 靠它判斷 popUp 選單還在不在
+build_winlist "$WINLIST" || { echo "swiftc 編 winlist 失敗：$(cat "$WINLIST.err")"; exit 2; }
 OWNED=1
 ln -s "$REEL" "$TMP/reel.mp4"
 mkdir -p "$TMP/data-bg" "$TMP/data-empty"

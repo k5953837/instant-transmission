@@ -15,7 +15,7 @@ import AppKit
 ///   放在標準引擎參數**前面**（直譯器參數，如 `-u mock.py`）。
 /// - `IT_ENGINE_ARGS`（沒設 IT_ENGINE）：附加在內建引擎的標準參數**後面**（例如 `--video-file X --crop … --hold 0.4`）。
 /// - `IT_TEST_STATUS=<檔案>`：沒設 IT_TEST_CONTROL 也會寫狀態檔（只觀察、不改變外殼行為）。
-///   啟動提示（HUD）顯示時寫 `EVENT hud <一行文字>`，⌃⌥⌘M／`popup` 叫出選單時寫 `EVENT popup`。
+///   啟動提示（HUD）顯示時寫 `EVENT hud <一行文字>`，⌃⌥⌘M／`popup` 叫出選單時寫 `EVENT popup`，主選單關閉時寫 `EVENT menu_closed`。
 /// - `IT_TEST_HUD_HOLD=<秒>`：覆蓋 HUD 的停留秒數（截圖用，免得 2.2 秒內來不及抓）。
 /// - `IT_TEST_APPEARANCE=dark|light`：只把這個 App 自己的視窗（選單、HUD）改成深色／淺色，不動系統外觀。
 enum TestHooks {
