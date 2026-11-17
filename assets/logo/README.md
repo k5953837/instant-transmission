@@ -15,7 +15,7 @@
 | `mark-simple.svg` | 簡化版（≤64 px）：粗黑框、10 條粗集中線、人像放大且實心、白縫加寬、拿掉 SFX。16／32 px 靠它才看得清 |
 | `mark-512.png`、`mark-1024.png` | 完整版匯出，README 引用 |
 | `menubar/*.svg｜*.pdf｜*.png｜@2x.png` | 選單列 template 字形（見下） |
-| `preview/` | 預覽圖：`sheet-app-icon.png`（7 個尺寸、淺／深底）、`icon-<px>.png`、`menubar-glyphs.png` |
+| `preview/` | 預覽圖：`sheet-app-icon.png`（16～512 共 6 個尺寸、淺／深底）、`icon-<px>.png`、`menubar-glyphs.png` |
 | `build_logo.py` | 產生 SVG（把集中線的隨機抖動固定住）。改了它要重跑：`.venv/bin/python assets/logo/build_logo.py` |
 | `export.sh`、`render.swift` | 由 SVG 匯出 PNG／PDF／預覽圖，只做渲染、不開 GUI |
 

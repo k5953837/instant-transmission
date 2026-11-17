@@ -544,7 +544,7 @@ PV_COUNTDOWN = 5  # 重拍背景倒數（含擷取）期間的狀態碼；不是
 
 class PreviewFeed:
     """預覽共享檔的寫入端。建構時 unlink 舊檔再建新檔（絕不在原檔上截斷：舊讀取端的映射會 SIGBUS）；
-    檔案在 close() 時刪除。建不起來丟 OSError，呼叫端回 error preview_failed。"""
+    檔案在 close() 時刪除（只刪自己建的那個 inode）。建不起來丟例外，呼叫端回 error preview_failed。"""
 
     def __init__(self, path, out_w, out_h):
         self.path = str(path)
@@ -553,27 +553,34 @@ class PreviewFeed:
         self.stride = self.w * 4
         self.slot_size = PV_SLOT_HEADER + self.stride * self.h
         self.mm = self.seqv = self.pix = None
+        self.ino = None  # 自己建的檔（st_dev, st_ino）：close() 只刪自己的檔，不會刪到之後別的引擎在同路徑新建的檔
         try:
             os.unlink(self.path)
         except FileNotFoundError:
             pass
         fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o644)
         try:
-            os.ftruncate(fd, PV_HEADER + 2 * self.slot_size)
+            st = os.fstat(fd)
+            self.ino = (st.st_dev, st.st_ino)
+            # 真的寫滿 0，不用 ftruncate 開稀疏檔：磁碟滿時在這裡就丟 OSError（→ preview_failed），
+            # 而不是之後寫映射頁時才配置失敗、被 SIGBUS 直接殺掉（except 攔不到，會議輸出跟著斷）
+            left = memoryview(bytes(PV_HEADER + 2 * self.slot_size))
+            while left:
+                left = left[os.write(fd, left):]
             self.mm = mmap.mmap(fd, 0)
+            struct.pack_into("<4s7I", self.mm, 0, PV_MAGIC, PV_VERSION, self.w, self.h, self.stride, PV_FORMAT_BGRA, self.slot_size, PV_HEADER)
+            struct.pack_into("<I", self.mm, 40, os.getpid())
+            self.seqv = np.ndarray((1,), np.uint64, buffer=self.mm, offset=32)  # 8 bytes 對齊，一次寫入
+            self.seqv[0] = 0  # 0＝還沒有任何一幀
+            self.pix = [
+                np.ndarray((self.h, self.w, 4), np.uint8, buffer=self.mm, offset=PV_HEADER + k * self.slot_size + PV_SLOT_HEADER)
+                for k in (0, 1)
+            ]
         except BaseException:
             self.close()
             raise
         finally:
             os.close(fd)
-        struct.pack_into("<4s7I", self.mm, 0, PV_MAGIC, PV_VERSION, self.w, self.h, self.stride, PV_FORMAT_BGRA, self.slot_size, PV_HEADER)
-        struct.pack_into("<I", self.mm, 40, os.getpid())
-        self.seqv = np.ndarray((1,), np.uint64, buffer=self.mm, offset=32)  # 8 bytes 對齊，一次寫入
-        self.seqv[0] = 0  # 0＝還沒有任何一幀
-        self.pix = [
-            np.ndarray((self.h, self.w, 4), np.uint8, buffer=self.mm, offset=PV_HEADER + k * self.slot_size + PV_SLOT_HEADER)
-            for k in (0, 1)
-        ]
         self.seq = 0
 
     def write(self, frame_bgr, state: int, progress: float, countdown: int):
@@ -594,10 +601,15 @@ class PreviewFeed:
         if self.mm is not None:
             self.mm.close()
             self.mm = None
+        if self.ino is None:
+            return
         try:
-            os.unlink(self.path)
+            st = os.stat(self.path)
+            if (st.st_dev, st.st_ino) == self.ino:
+                os.unlink(self.path)
         except FileNotFoundError:
             pass
+        self.ino = None
 
 
 class Control:
@@ -804,7 +816,7 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
                             try:
                                 feed = PreviewFeed(feed_path, W, H)
                                 next_pv = 0.0
-                            except OSError as e:
+                            except Exception as e:  # noqa: BLE001 — 預覽建不起來不能讓引擎（會議輸出）跟著結束
                                 print("⚠️ 預覽共享檔建立失敗：", e)
                                 ctl.error("preview_failed", "預覽畫面建立失敗")
                                 ctl.emit("preview", on=False)
@@ -920,7 +932,8 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
                     last_state = state
                     ctl.emit("state", state=state)
                 if feed is not None and now >= next_pv:
-                    next_pv = max(next_pv + 1.0 / PV_FPS, now)  # 累加式節流：30fps 的來源也能穩定落在 ~15fps
+                    # 累加式節流：30fps 的來源也能穩定落在 ~15fps；落後超過一個週期（剛開預覽、鏡頭卡頓）就從現在重新起算，不連寫兩幀補進度
+                    next_pv = (next_pv if now - next_pv < 1.0 / PV_FPS else now) + 1.0 / PV_FPS
                     cd = (5 - int(now - rebg["t0"])) if rebg is not None and now - rebg["t0"] < 5 else 0
                     try:
                         feed.write(composed, PV_COUNTDOWN if rebg is not None else PV_STATE[state], progress, cd)

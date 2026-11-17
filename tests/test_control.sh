@@ -43,10 +43,11 @@ if waitlog '"ready"' $TMP/ev.log 240; then
   echo "preview on" >&3
   if waitlog '"on": true' $TMP/ev.log 80 && poll 40 0.25 test -s $D4/preview.bin; then
     pass "preview on → 資料夾出現 preview.bin"
-    build_winlist $TMP/winlist || fail "編不出 winlist（$(cat $TMP/winlist.err)）"
-    sleep 1   # OpenCV 舊行為是第一幀 imshow 後才冒出視窗；多等一下才不會漏看
-    NW=$($TMP/winlist $E | wc -l | tr -d ' ')
-    [[ $NW -eq 0 ]] && pass "控制模式預覽開著：引擎行程沒有任何視窗" || fail "引擎行程有 $NW 個視窗（控制模式不得開 OpenCV 視窗）"
+    if build_winlist $TMP/winlist; then
+      sleep 1   # OpenCV 舊行為是第一幀 imshow 後才冒出視窗；多等一下才不會漏看
+      NW=$($TMP/winlist $E | wc -l | tr -d ' ')
+      [[ $NW -eq 0 ]] && pass "控制模式預覽開著：引擎行程沒有任何視窗" || fail "引擎行程有 $NW 個視窗（控制模式不得開 OpenCV 視窗）"
+    else fail "編不出 winlist（$(cat $TMP/winlist.err)），無法檢查引擎視窗"; fi
     [[ "$(app_type $E)" != Foreground ]] && pass "控制模式預覽開著：引擎不是一般 App（沒有 Dock 圖示）" || fail "引擎被 LaunchServices 當成一般 App（Dock 會出現圖示）"
   else fail "preview on 之後沒有 preview 事件或沒有 preview.bin"; fi
   echo toggle >&3

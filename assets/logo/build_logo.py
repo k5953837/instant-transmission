@@ -109,7 +109,7 @@ def sfx_paths(text: str, size: float):
 BODY = '<rect x="100" y="100" width="824" height="824" rx="184"/>'
 
 
-def body_open(frame_w):
+def body_open():
     # 描邊畫在 clip 內側：外框 = 漫畫格的粗黑框
     return f"""  <defs><clipPath id="body">{BODY}</clipPath></defs>
   <g fill="{PAPER}">{BODY}</g>"""
@@ -120,7 +120,7 @@ def mark(simple: bool) -> str:
     rays = focus_rays(512, 512, seed=SEED, base_r=760, **g["rays"])
     parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">',
              f"  <title>瞬間移動 {'簡化版（小尺寸）' if simple else '完整版'}</title>",
-             body_open(g["frame"]),
+             body_open(),
              f'  <g clip-path="url(#body)" fill="{INK}">', rays_svg(rays), "  </g>",
              bust(g),
              f'  <path d="{g["slit"]}" fill="{PAPER}" stroke="{INK}" stroke-width="{g["slit_ink"]}" stroke-linejoin="round"/>']

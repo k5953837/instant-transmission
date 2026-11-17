@@ -27,7 +27,7 @@ done
 "$R" sheet "$L/preview/menubar-glyphs.png" \
   "$L/menubar/standby.svg:standby" "$L/menubar/live.svg:live" "$L/menubar/gone.svg:gone" "$L/menubar/error.svg:error"
 
-# 總覽：同一排 7 個尺寸（原尺寸，不縮放），上淺下深
+# 總覽：同一排 6 個尺寸 16～512（原尺寸，不縮放；1024 放不進 540 高的格子），上淺下深
 rm -f "$TMP"/row-*.png
 for bg in "#F2F2F7" "#1C1C1E"; do
   args=()

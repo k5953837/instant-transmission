@@ -119,6 +119,9 @@ class PreviewFeed:
         try:
             os.ftruncate(fd, PV_HEADER + 2 * PV_SLOT_SIZE)
             self.mm = mmap.mmap(fd, 0)
+        except BaseException:
+            os.unlink(self.path)  # 建到一半失敗：不留半個檔
+            raise
         finally:
             os.close(fd)
         struct.pack_into("<4s7I", self.mm, 0, b"ITPV", 1, PV_W, PV_H, PV_STRIDE, 1, PV_SLOT_SIZE, PV_HEADER)
@@ -300,6 +303,7 @@ def main():
     if run_fail:
         def die():
             emit("error", code=run_fail, msg="虛擬鏡頭子程序意外結束")
+            mock.feed.close()  # 同真引擎：收尾（刪預覽檔）在 bye 之前
             emit("bye")
             os._exit(3)
         mock.later(0.6, die)
