@@ -92,6 +92,11 @@ new_case() {
     defaults delete "$SUITE" 2>/dev/null
 }
 launch_shell() { # launch_shell [App 參數…]（例如 --login）；IT_TEST_HUD_HOLD 這類額外環境變數由呼叫端 export
+    # 第一次使用引導：預設明確傳 skip（既有案例不被引導視窗干擾）；ONBOARD_MODE=force 強制顯示、=unset 不傳（走真正的「第一次啟動」判斷）。
+    # 相機權限：預設 authorized（引導第 1 步自動跳過）；CAMERA_AUTH=denied|notDetermined 模擬其他狀態（只在測試鉤子啟用時生效，不會跳系統視窗）。
+    local ob=()
+    [[ "${ONBOARD_MODE:-skip}" != unset ]] && ob=("IT_TEST_ONBOARDING=${ONBOARD_MODE:-skip}")
+    env ${ob[@]+"${ob[@]}"} IT_TEST_CAMERA_AUTH="${CAMERA_AUTH:-authorized}" \
     IT_TEST_CONTROL="$FIFO" IT_TEST_STATUS="$STATUS" \
     IT_ENGINE="$PY" IT_ENGINE_ARGS="-u $MOCK --tag $TAG" \
         "$BIN" "$@" >"$CASE_DIR/shell.out" 2>&1 &
@@ -109,7 +114,8 @@ end_case() { # 收掉這個案例殘留的外殼與引擎，清掉 MOCK_* 設定
     pkill -9 -f -- "--tag $TAG" 2>/dev/null
     exec 9>&-
     unset MOCK_FAIL MOCK_FAIL_ONCE MOCK_FAIL_DELAY MOCK_EXIT_DELAY MOCK_READY_DELAY MOCK_QUIT_DELAY \
-          MOCK_IGNORE_QUIT MOCK_EMIT_ERROR MOCK_RUN_FAIL MOCK_LOG
+          MOCK_IGNORE_QUIT MOCK_EMIT_ERROR MOCK_RUN_FAIL MOCK_LOG MOCK_STEP MOCK_PREVIEW_FAIL \
+          IT_DATA_DIR ONBOARD_MODE CAMERA_AUTH
 }
 
 # ---------- 案例 ----------
@@ -271,7 +277,7 @@ case_j() { # IT_DATA_DIR 覆蓋資料夾；IT_ENGINE_ARGS 在沒設 IT_ENGINE �
     cp "$MOCK" "$fake/Contents/Resources/engine/mock.py"
     printf '#!/usr/bin/python3\nimport os,sys\nos.execv("/usr/bin/python3",["python3","-u",os.path.join(os.path.dirname(__file__),"mock.py")]+sys.argv[1:])\n' > "$fake/Contents/Resources/engine/engine"
     chmod +x "$fake/Contents/Resources/engine/engine"
-    IT_TEST_CONTROL="$FIFO" IT_TEST_STATUS="$STATUS" IT_DATA_DIR="$CASE_DIR/data" IT_ENGINE_ARGS="--tag $TAG --marker-x" \
+    IT_TEST_ONBOARDING=skip IT_TEST_CONTROL="$FIFO" IT_TEST_STATUS="$STATUS" IT_DATA_DIR="$CASE_DIR/data" IT_ENGINE_ARGS="--tag $TAG --marker-x" \
         "$fake/Contents/MacOS/瞬間移動" >"$CASE_DIR/shell.out" 2>&1 &
     SHELL_PID=$!
     wait_phase running 8 || fail "j 前置：沒進入執行中" "$(status_last)"
@@ -283,7 +289,7 @@ case_j() { # IT_DATA_DIR 覆蓋資料夾；IT_ENGINE_ARGS 在沒設 IT_ENGINE �
 }
 
 case_k() { # 啟動提示（HUD）與 ⌃⌥⌘M 選單：ready 後出現 HUD、--login 待命不出現、FIFO popup 與熱鍵走同一個動作
-    new_case k
+    new_case k; export IT_DATA_DIR="$CASE_DIR/data"   # k1b 的「使用教學…」會開引導（第 2 步要求預覽檔）：用案例自己的資料夾，不碰使用者的
     launch_shell
     wait_phase running 8 || fail "k 前置：沒進入執行中" "$(status_last)"
     local hud ok=0
@@ -291,8 +297,12 @@ case_k() { # 啟動提示（HUD）與 ⌃⌥⌘M 選單：ready 後出現 HUD、
     hud=$(grep '^EVENT hud ' "$STATUS" | head -1)
     [[ "$hud" == *瞬間移動：輸出中* && "$hud" == *"⌃⌥⌘T"* && "$hud" == *"⌃⌥⌘M"* ]] && ok=1
     check "k1 ready 後顯示 HUD（輸出中＋兩個熱鍵）" "$hud" [ "$ok" = 1 ]
-    ctl onboarding   # 選單「使用教學…」的佔位動作：目前只寫 EVENT onboarding_requested（引導視窗之後接線）
-    check "k1b 「使用教學…」→ EVENT onboarding_requested" "$(tail -3 "$STATUS")" waitlog '^EVENT onboarding_requested' "$STATUS" 20
+    ctl onboarding   # 選單「使用教學…」：記錄 EVENT onboarding_requested，並開引導視窗（相機已授權 → 直接第 2 步）
+    check "k1b 「使用教學…」→ EVENT onboarding_requested、引導視窗開在第 2 步（相機已授權就跳過第 1 步）" "$(tail -4 "$STATUS")" \
+        waitlog '^EVENT onboarding step 2' "$STATUS" 20
+    ctl "onboarding close"
+    check "k1c 引導視窗可關（EVENT onboarding close）、關掉不影響執行中" "$(tail -3 "$STATUS") 階段=$(phase)" \
+        waitlog '^EVENT onboarding close' "$STATUS" 20
     ctl popup
     check "k2 FIFO popup → EVENT popup" "$(tail -3 "$STATUS")" waitlog '^EVENT popup' "$STATUS" 20
     ctl popup                                   # 選單開著時再按一次＝收起來，不會開第二個
@@ -328,7 +338,188 @@ case_k() { # 啟動提示（HUD）與 ⌃⌥⌘M 選單：ready 後出現 HUD、
     end_case
 }
 
-case_a; case_b; case_c; case_d; case_e; case_f; case_g; case_h; case_i; case_j; case_k
+# ---------- 預覽視窗與第一次使用引導（mock 引擎的合成畫面；資料夾一律用案例自己的，不碰使用者的背景圖與預覽檔）----------
+
+poll() { # poll <次數> <間隔秒> <指令…>：最多試這麼多次，成功回 0
+    local n=$1 s=$2 i
+    shift 2
+    for ((i = 0; i < n; i++)); do
+        "$@" && return 0
+        sleep "$s"
+    done
+    return 1
+}
+# 狀態檔（$STATUS）與 mock 記錄（$MOCK_LOG）的小查詢
+frame_seqs() { grep '^EVENT preview_frame ' "$STATUS" | awk '{print $3}' | tr '\n' ' '; }
+frame_count() { count_lines '^EVENT preview_frame ' "$STATUS"; }
+st_count() { count_lines "$1" "$STATUS"; }                       # st_count <pattern>
+st_is() { [[ "$(st_count "$1")" == "$2" ]]; }                    # st_is <pattern> <次數>
+mock_cmds() { grep -c -- "^CMD $1\$" "$MOCK_LOG" 2>/dev/null || true; }
+mock_is() { [[ "$(mock_cmds "$1")" == "$2" ]]; }                 # mock_is <指令> <次數>
+has_st() { grep -q -- "$1" "$STATUS" 2>/dev/null; }
+has_mock() { grep -q -- "$1" "$MOCK_LOG" 2>/dev/null; }
+frames_advanced() { # 至少兩筆 preview_frame，而且最後一筆的 seq 比第一筆大
+    (( $(frame_count) >= 2 )) && awk '/^EVENT preview_frame /{a[++i]=$3} END{exit !(a[i]>a[1])}' "$STATUS"
+}
+frames_above() { (( $(frame_count) > $1 )); }
+no_engine_args() { [[ "$(count_lines '^ARGS ' "$MOCK_LOG")" == 0 ]]; }
+is_standby_or_none() { [[ -z "$(phase)" || "$(phase)" == standby ]]; }
+
+case_l() { # 預覽視窗：顯示預覽 → 視窗開、畫面更新（seq 遞增）；使用者關視窗 → 送 preview off；再開能重新連上
+    new_case l; export IT_DATA_DIR="$CASE_DIR/data"
+    launch_shell
+    wait_phase running 8 || fail "l 前置：沒進入執行中" "$(status_last)"
+    ctl preview                                 # 等於選單「顯示預覽」
+    check "l1 顯示預覽 → 外殼開預覽視窗（EVENT preview_window open）" "$(tail -4 "$STATUS")" \
+        poll 80 0.25 has_st '^EVENT preview_window open'
+    check "l1b 引擎收到 preview on 並回 preview 事件" "mock=$(grep '^CMD preview' "$MOCK_LOG" | tr '\n' ';')" \
+        poll 40 0.25 has_st '^EVENT preview 1'
+    check "l2 畫面更新：preview_frame 的 seq 遞增（至少兩筆、最後一筆比第一筆大；mock 15 fps、每 15 幀記一次）" "seq=$(frame_seqs)" \
+        poll 40 0.25 frames_advanced
+    ctl "preview close"                          # 等於使用者按預覽視窗的關閉鈕
+    check "l3 關預覽視窗 → 引擎收到 preview off" "mock=$(grep '^CMD preview' "$MOCK_LOG" | tr '\n' ';')" \
+        poll 40 0.25 has_mock '^CMD preview off'
+    check "l3b 視窗關閉事件（EVENT preview_window close）與引擎的 preview off 確認" "$(grep -E 'preview' "$STATUS" | tail -4 | tr '\n' ';')" \
+        poll 40 0.25 st_is '^EVENT preview 0' 1
+    check "l3c preview_window close 已記錄一次" "$(grep preview_window "$STATUS" | tr '\n' ';')" st_is '^EVENT preview_window close' 1
+    sleep 1.5                                    # 關了之後不該再有新畫面事件（負面檢查，沒有可輪詢的條件）
+    local n0 n1 ok=0
+    n0=$(frame_count)
+    sleep 1.5
+    n1=$(frame_count)
+    [[ "$n1" == "$n0" && ! -e "$IT_DATA_DIR/preview.bin" ]] && ok=1
+    check "l4 關掉之後畫面不再更新（preview_frame 筆數 $n0→$n1 不變）、共享檔已刪" "筆數 $n0→$n1 檔案=$(ls "$IT_DATA_DIR" 2>&1 | tr '\n' ' ')" [ "$ok" = 1 ]
+    ctl preview                                  # 再開：引擎換新檔、外殼重新 mmap
+    check "l5 再開預覽：視窗第二次開、畫面又開始更新（重新連上新檔）" "open 次數=$(st_count '^EVENT preview_window open') 畫面筆數=$(frame_count)" \
+        poll 40 0.25 frames_above "$n1"
+    check "l5b 視窗第二次開" "open 次數=$(st_count '^EVENT preview_window open')" st_is '^EVENT preview_window open' 2
+    ctl preview                                  # 用選單取消勾選（程式端收起）
+    check "l6 取消勾選 → 視窗收起（第二次 preview_window close）、引擎第二次收到 preview off" \
+        "close=$(st_count '^EVENT preview_window close') off=$(mock_cmds 'preview off')" \
+        poll 40 0.25 mock_is 'preview off' 2
+    check "l6b 第二次 preview_window close" "close=$(st_count '^EVENT preview_window close')" st_is '^EVENT preview_window close' 2
+    end_case
+}
+
+case_m() { # 第一次使用引導（強制顯示、相機已授權）：第 1 步自動跳過 → 第 2 步拍背景（rebg 倒數）→ 第 3 步 mock 送 gone → 完成
+    new_case m; export IT_DATA_DIR="$CASE_DIR/data" ONBOARD_MODE=force MOCK_STEP=0.2
+    launch_shell
+    check "m1 強制顯示：相機已授權 → 第 1 步自動跳過、直接第 2 步" "$(grep onboarding "$STATUS" | tr '\n' ';')" \
+        poll 120 0.25 has_st '^EVENT onboarding step 2'
+    wait_phase running 8 || fail "m 前置：沒進入執行中" "$(status_last)"
+    check "m1b 沒有出現第 1 步" "$(grep onboarding "$STATUS" | tr '\n' ';')" st_is '^EVENT onboarding step 1' 0
+    check "m2 第 2 步要求預覽：引擎收到 preview on 並回事件" "mock=$(grep '^CMD' "$MOCK_LOG" | tr '\n' ';')" \
+        poll 40 0.25 has_st '^EVENT preview 1'
+    check "m2b 沒勾選「顯示預覽」→ 不開預覽視窗（引導內嵌的預覽不是獨立視窗）" "視窗 open 次數=$(st_count '^EVENT preview_window open')" \
+        st_is '^EVENT preview_window open' 0
+    check "m2c 引導內嵌預覽讀得到畫面（preview_frame 有紀錄）" "seq=$(frame_seqs)" poll 40 0.25 has_st '^EVENT preview_frame '
+    ctl "onboarding next"                        # 第 2 步主要按鈕＝開始倒數（送 rebg）
+    check "m3 拍背景：rebg → mock 倒數 5→1 → bg_saved → 進入第 3 步" "$(grep -E 'onboarding|row1' "$STATUS" | tail -8 | tr '\n' ';')" \
+        poll 160 0.25 has_st '^EVENT onboarding step 3'
+    local ok=0
+    [[ "$(mock_cmds rebg)" == 1 && -s "$IT_DATA_DIR/background.png" ]] && ok=1
+    check "m3b mock 收到 rebg、背景檔存好" "mock=$(grep '^CMD' "$MOCK_LOG" | tr '\n' ';')" [ "$ok" = 1 ]
+    check "m3c 倒數事件經外殼出現在第一行（倒數 5…1，至少 5 筆）" "$(grep '^EVENT row1 倒數' "$STATUS" | tr '\n' ';')" \
+        [ "$(st_count '^EVENT row1 倒數')" -ge 5 ]
+    ctl "onboarding next"                        # 還沒成功就按「完成」：沒有作用
+    sleep 0.5
+    check "m4 第 3 步還沒消失時按完成沒有作用（沒有 done）" "$(grep onboarding "$STATUS" | tail -3 | tr '\n' ';')" st_is '^EVENT onboarding done' 0
+    ctl toggle                                   # 等於使用者做手勢：mock 走 vanishing → gone
+    check "m5 第 3 步：state gone → 成功（EVENT onboarding success）" "$(grep -E 'state|onboarding' "$STATUS" | tail -5 | tr '\n' ';')" \
+        poll 80 0.25 has_st '^EVENT onboarding success'
+    ctl "onboarding next"                        # 完成
+    check "m6 完成 → EVENT onboarding done，接著視窗關閉（onboarding close）" "$(grep onboarding "$STATUS" | tail -4 | tr '\n' ';')" \
+        poll 80 0.25 has_st '^EVENT onboarding close'
+    check "m6b 有 done、而且 done 在 close 之前" "$(grep -n 'onboarding' "$STATUS" | tail -4 | tr '\n' ';')" \
+        awk '/^EVENT onboarding done/{d=NR} /^EVENT onboarding close/{c=NR} END{exit !(d && c && d<c)}' "$STATUS"
+    check "m7 引導結束不再需要預覽 → 引擎收到 preview off" "mock=$(grep '^CMD preview' "$MOCK_LOG" | tr '\n' ';')" \
+        poll 40 0.25 has_mock '^CMD preview off'
+    check "m7b 外殼仍在執行中" "階段=$(phase)" [ "$(phase)" = running ]
+    end_case
+}
+
+case_n() { # 引導中途關閉：不算完成、不影響輸出、預覽需求收回、可重開
+    new_case n; export IT_DATA_DIR="$CASE_DIR/data" ONBOARD_MODE=force
+    launch_shell
+    poll 120 0.25 has_st '^EVENT onboarding step 2' || fail "n 前置：沒有第 2 步" "$(grep onboarding "$STATUS" | tr '\n' ';')"
+    wait_phase running 8 || fail "n 前置：沒進入執行中" "$(status_last)"
+    poll 40 0.25 has_st '^EVENT preview 1'
+    ctl "onboarding close"
+    check "n1 中途關閉：預覽需求收回（引擎收到 preview off）" "$(grep onboarding "$STATUS" | tr '\n' ';') mock=$(grep '^CMD preview' "$MOCK_LOG" | tr '\n' ';')" \
+        poll 40 0.25 has_mock '^CMD preview off'
+    local ok=0
+    [[ "$(st_count '^EVENT onboarding close')" == 1 && "$(st_count '^EVENT onboarding done')" == 0 && "$(phase)" == running ]] && ok=1
+    check "n1b 有 onboarding close、沒有 done、外殼仍在執行中" "$(grep onboarding "$STATUS" | tr '\n' ';') 階段=$(phase)" [ "$ok" = 1 ]
+    ctl toggle                                   # 外殼其餘功能照常（沒有背景檔：mock 回 no_bg 不消失，這裡只確認指令送得到、外殼沒事）
+    sleep 0.5
+    ok=0
+    [[ "$(phase)" == running ]] && has_mock '^CMD toggle' && ok=1
+    check "n2 關掉引導後外殼仍在執行中、引擎收到 toggle" "階段=$(phase) toggle=$(mock_cmds toggle)" [ "$ok" = 1 ]
+    ctl "onboarding"                             # 「使用教學…」可以再開
+    check "n3 關掉之後選單「使用教學…」可重開（第二次 step 2）" "$(grep 'onboarding step' "$STATUS" | tr '\n' ';')" \
+        poll 40 0.25 st_is '^EVENT onboarding step 2' 2
+    end_case
+}
+
+case_o() { # 相機權限：notDetermined → 按「允許相機」→ 授權後才啟動引擎、進第 2 步；denied → 停在第 1 步、「打開系統設定」只記錄
+    new_case o; export IT_DATA_DIR="$CASE_DIR/data" ONBOARD_MODE=force CAMERA_AUTH=notDetermined
+    launch_shell
+    poll 120 0.25 has_st '^EVENT onboarding step 1' || fail "o 前置：沒有第 1 步" "$(tail -3 "$STATUS")"
+    sleep 1.5                                    # 負面檢查：授權前引擎不該啟動（沒有可輪詢的條件）
+    local ok=0
+    no_engine_args && is_standby_or_none && ok=1
+    check "o1 notDetermined：第 1 步顯示、授權前引擎沒有啟動（沒有 ARGS 記錄、仍是待命）" "階段=$(phase) ARGS=$(count_lines '^ARGS ' "$MOCK_LOG")" [ "$ok" = 1 ]
+    ctl "onboarding next"                        # 「允許相機」（模擬授權）
+    check "o2 按「允許相機」→ 授權 → 第 2 步" "$(grep onboarding "$STATUS" | tr '\n' ';')" poll 120 0.25 has_st '^EVENT onboarding step 2'
+    check "o2b 引擎在授權之後才啟動、進入執行中" "階段=$(phase)" wait_phase running 12
+    end_case
+
+    new_case o3; export IT_DATA_DIR="$CASE_DIR/data" ONBOARD_MODE=force CAMERA_AUTH=denied
+    launch_shell
+    poll 120 0.25 has_st '^EVENT onboarding step 1' || fail "o3 前置：沒有第 1 步" "$(tail -3 "$STATUS")"
+    ctl "onboarding next"                        # 「打開系統設定」（測試中只記錄、不真的開）
+    poll 40 0.25 has_st '^EVENT onboarding open_settings'
+    sleep 1.5
+    ok=0
+    [[ "$(st_count '^EVENT onboarding open_settings')" == 1 && "$(st_count '^EVENT onboarding step 2')" == 0 ]] && no_engine_args && ok=1
+    check "o3 denied：停在第 1 步、按「打開系統設定」只記錄 open_settings、引擎仍沒啟動" "$(grep onboarding "$STATUS" | tr '\n' ';') ARGS=$(count_lines '^ARGS ' "$MOCK_LOG")" [ "$ok" = 1 ]
+    end_case
+}
+
+case_p() { # 第一次啟動判斷：沒設 IT_TEST_ONBOARDING 時，乾淨網域的手動啟動會顯示、記下之後不再顯示；--login 不顯示
+    new_case p; export IT_DATA_DIR="$CASE_DIR/data" ONBOARD_MODE=unset
+    launch_shell
+    check "p1 第一次手動啟動（乾淨網域、沒設 IT_TEST_ONBOARDING）→ 自動顯示引導（正向對照）" "$(tail -3 "$STATUS")" \
+        poll 120 0.25 has_st '^EVENT onboarding step 2'
+    ctl "onboarding close"
+    waitlog '^EVENT onboarding close' "$STATUS" 20
+    ctl quit
+    wait_dead "$SHELL_PID" 9 || kill -9 "$SHELL_PID" 2>/dev/null
+    wait "$SHELL_PID" 2>/dev/null
+    : > "$STATUS"                                # 同一個網域再啟動一次（不清 defaults）
+    launch_shell
+    wait_phase running 8 || fail "p2 前置：第二次啟動沒進入執行中" "$(status_last)"
+    sleep 2                                      # 負面檢查：記下之後不再自動出現
+    check "p2 同一網域第二次啟動 → 不再自動顯示（onboardingDone 已記）" "$(grep onboarding "$STATUS" | tr '\n' ';')" \
+        st_is '^EVENT onboarding step' 0
+    end_case
+
+    new_case p3; export IT_DATA_DIR="$CASE_DIR/data" ONBOARD_MODE=unset
+    launch_shell --login
+    sleep 2.5                                    # 負面檢查：--login 待命，不該跳引導
+    local ok=0
+    [[ "$(st_count '^EVENT onboarding')" == 0 ]] && is_standby_or_none && ok=1
+    check "p3 --login（乾淨網域）→ 不顯示引導、仍是待命" "$(grep onboarding "$STATUS" | tr '\n' ';') 階段=$(phase)" [ "$ok" = 1 ]
+    end_case
+
+    new_case p4; export IT_DATA_DIR="$CASE_DIR/data" ONBOARD_MODE=force
+    launch_shell --login
+    sleep 2.5
+    check "p4 --login 即使強制顯示也不顯示（登入時啟動不打擾）" "$(grep onboarding "$STATUS" | tr '\n' ';')" st_is '^EVENT onboarding step' 0
+    end_case
+}
+
+case_a; case_b; case_c; case_d; case_e; case_f; case_g; case_h; case_i; case_j; case_k; case_l; case_m; case_n; case_o; case_p
 
 echo "----"
 if ((FAILS == 0)); then echo "ALL PASS"; else echo "$FAILS FAIL"; fi

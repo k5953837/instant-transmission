@@ -7,9 +7,9 @@
 # 環境變數：E2E_PLATE_BGR="b g r"  背景板顏色（預設綠色 "40 170 40"）；故意設成非綠色可看 m2／m3 變紅。
 #           E2E_M3_WATCH=<檔案>  m3 改盯這個（必須是不會被重拍改掉的綠色 png）而不是真的 background.png，用來確認 m3 真的會因為「背景檔沒變」而紅。
 # 案例：m1 停止／開始  m2 消失／出現  m3 重拍背景（倒數 5→1、背景檔換成真畫面）  m4 特效切換  m5 鏡頭切換（重啟引擎）
-#       m6 顯示預覽  m7 登入時啟動（LaunchAgent plist）  m8 --login 待命啟動  m9 結束
+#       m6 顯示預覽（外殼的原生視窗：標題、畫面更新、引擎 0 視窗、無 Dock 圖示）  m6b 用視窗關閉鈕關預覽  m7 登入時啟動（LaunchAgent plist）  m8 --login 待命啟動  m9 結束
 # 不碰真的資料夾（IT_DATA_DIR）、真的 UserDefaults 與 OBS Studio；登入項目 plist 只有在測試前不存在時才測，結束時（含被中斷）只刪「本測試自己建的」那一個。
-# 螢幕鎖定時 AX 選單點擊仍然有效（實測），但 CGWindowList 不會更新「視窗被關掉」：m6 的視窗消失與前景檢查會註明略過。
+# 螢幕鎖定時 AX 選單點擊仍然有效（實測），但 CGWindowList 不會更新「視窗被關掉」：m6／m6b 的視窗檢查與前景檢查會註明略過。
 cd "${0:A:h}/.."
 source tests/lib.sh
 zmodload zsh/datetime   # $EPOCHREALTIME
@@ -62,7 +62,7 @@ launch_app() {
   : > "$STATUS"
   local appargs=()
   (($#)) && appargs=(--args "$@")
-  open -n --env "IT_DATA_DIR=$DATA" --env "IT_TEST_STATUS=$STATUS" \
+  open -n --env "IT_DATA_DIR=$DATA" --env "IT_TEST_STATUS=$STATUS" --env IT_TEST_ONBOARDING=skip \
        --env "IT_ENGINE_ARGS=--video-file $TMP/reel.mp4 --crop $CROP --hold 999" "$APP" "${appargs[@]}"
 }
 phase_count() { count_lines "^PHASE $1" "$STATUS"; }
@@ -87,10 +87,23 @@ import cv2,sys,numpy as np
 r=lambda p: cv2.resize(cv2.imread(p),(64,36),interpolation=cv2.INTER_AREA).astype(float)
 print(round(float(np.abs(r(sys.argv[1])-r(sys.argv[2])).mean()),1))" "$1" "$2"
 }
-# 預覽視窗：印出屬於 pid $1、標題含 "Instant Transmission (preview)"、而且在螢幕上（第 3 欄 onscreen=1）的視窗數
-preview_windows() { app_wins "$1" "Instant Transmission (preview)" | awk '$3 == 1' | wc -l | tr -d ' '; }
+# 預覽視窗（原生，屬於外殼自己）：印出屬於 pid $1、在螢幕上、一般層級（layer 0）、寬 >= 300 的視窗數。
+# 標題「瞬間移動 預覽」：有螢幕錄製權限時視窗標題讀得到，就一定要符合；沒有權限時系統不給別的程式的視窗標題（空的），只靠大小與層級判斷。
+preview_windows() { app_wins "$1" | awk '$2 == 0 && $3 == 1 && $7 >= 300 && (NF < 9 || index($0, "瞬間移動 預覽"))' | wc -l | tr -d ' '; }
 preview_win_up() { (( $(preview_windows "$1") > 0 )); }
 preview_win_gone() { (( $(preview_windows "$1") == 0 )); }
+# 引擎行程擁有的視窗總數（控制模式不開任何視窗，應該是 0）
+engine_window_count() { app_wins "$1" | wc -l | tr -d ' '; }
+# 預覽畫面在更新：狀態檔裡 EVENT preview_frame <seq>（每 15 幀記一次）至少兩筆、最後一筆的 seq 比第一筆大。
+# frame_base 之後新增的才算（每次開預覽 seq 會重來，所以用「這次新增」的行數）。
+frames_advanced() {
+  command grep '^EVENT preview_frame ' "$STATUS" | tail -n +$(( FRAME_BASE + 1 )) | awk '{a[++i]=$3} END{exit !(i >= 2 && a[i] > a[1])}'
+}
+off_events_above() { (( $(count_lines "^EVENT preview 0" "$STATUS") > $1 )); }   # 引擎確認 preview off 的累計次數超過 n
+# 用 AX 按預覽視窗的關閉鈕（等同使用者按左上角的紅色圓鈕）
+click_preview_close() {
+  osascript -e 'tell application "System Events" to tell process "瞬間移動" to click (first button of window "瞬間移動 預覽" whose subrole is "AXCloseButton")' >"$TMP/close.out" 2>&1
+}
 
 # ---------- m1 ----------
 case_m1() {
@@ -222,41 +235,76 @@ case_m5() {
 }
 
 # ---------- m6 ----------
+# 預覽是外殼自己的原生視窗（標題「瞬間移動 預覽」，視窗屬於外殼行程）：引擎只把畫面寫進共享檔，行程裡一個視窗都沒有。
+# 開：勾選 → 外殼視窗出現、畫面在更新（EVENT preview_frame 的 seq 遞增）、引擎沒有任何視窗、沒有 Dock 圖示、前景沒被搶走；
+# 關：取消勾選 → 視窗消失、引擎確認 preview off；再開之後用視窗的關閉鈕關（m6b）→ 勾選自動取消、引擎收到 preview off。
 case_m6() {
-  local ep locked="" ok=0 m6_front_note="" fo
+  local ep sp locked="" ok=0 m6_front_note="" fo
   screen_locked && locked=1
-  ep=$(engine_pid)
-  [[ -n $ep ]] || { fail "m6 顯示預覽：找不到引擎"; return; }
+  ep=$(engine_pid); sp=$(app_pids | head -1)
+  [[ -n $ep && -n $sp ]] || { fail "m6 顯示預覽：找不到引擎或外殼"; return; }
   ((locked)) || { finder_to_front || echo "NOTE m6：Finder 沒能成為最前面（使用者可能在操作別的程式），只檢查預覽視窗沒有讓前景變成外殼／引擎"; }
-  preview_win_gone $ep || { fail "m6 顯示預覽：還沒打開就已經有預覽視窗"; return; }
+  preview_win_gone $sp || { fail "m6 顯示預覽：還沒打開就已經有預覽視窗"; return; }
+  [[ "$(engine_window_count $ep)" == 0 ]] || { fail "m6 顯示預覽：打開之前引擎就擁有視窗" "$(app_wins $ep | tr '\n' ';')"; return; }
+  FRAME_BASE=$(count_lines "^EVENT preview_frame " "$STATUS")
   menu_click 顯示預覽 || { fail "m6 顯示預覽：點不到「顯示預覽」" "$(cat "$TMP/menu.err")"; return; }
-  waitlog "^EVENT preview 1" "$STATUS" 40 && poll 40 0.25 preview_win_up $ep \
+  waitlog "^EVENT preview 1" "$STATUS" 40 && waitlog "^EVENT preview_window open" "$STATUS" 40 \
     && [[ "$(menu_mark 顯示預覽)" == "✓" && "$(default_of preview)" == true ]] && ok=1
-  ((ok)) || { fail "m6 顯示預覽（開）" "引擎確認=$(command grep -c '^EVENT preview 1' "$STATUS") 視窗數=$(preview_windows $ep) 勾選=$(menu_mark 顯示預覽) defaults=$(default_of preview)"; return; }
+  ((ok)) || { fail "m6 顯示預覽（開）" "引擎確認=$(command grep -c '^EVENT preview 1' "$STATUS") 視窗事件=$(command grep -c '^EVENT preview_window open' "$STATUS") 勾選=$(menu_mark 顯示預覽) defaults=$(default_of preview)"; return; }
+  # 視窗在螢幕上（螢幕鎖定時 CGWindowList 不可靠，只靠事件）
+  if ! ((locked)); then
+    poll 40 0.25 preview_win_up $sp || { fail "m6 顯示預覽（開）：外殼沒有「瞬間移動 預覽」視窗在螢幕上" "$(app_wins $sp | tr '\n' ';')"; return; }
+  fi
+  # 畫面在更新：seq 遞增（每 15 幀記一筆，約 1 秒一筆）
+  poll 60 0.25 frames_advanced || { fail "m6 顯示預覽（開）：畫面沒有更新（preview_frame seq 沒遞增）" "seq=$(command grep '^EVENT preview_frame ' "$STATUS" | tail -n +$(( FRAME_BASE + 1 )) | awk '{print $3}' | tr '\n' ' ')"; return; }
+  local seqs; seqs=$(command grep '^EVENT preview_frame ' "$STATUS" | tail -n +$(( FRAME_BASE + 1 )) | awk '{print $3}' | tr '\n' ' ')
+  # 引擎一個視窗都沒有（不再有 OpenCV 視窗）
+  [[ "$(engine_window_count $ep)" == 0 ]] || { fail "m6 顯示預覽（開）：引擎擁有視窗（預覽應該只在外殼）" "$(app_wins $ep | tr '\n' ';')"; return; }
   if ! ((locked)); then
     # 先等 1 秒再看前景：搶焦點是預覽視窗出現「之後」才可能發生的事，沒有可輪詢的條件（否則一開始就看會永遠通過）
     sleep 1
-    # 「搶走焦點」＝前景變成 瞬間移動 外殼或它的引擎；前景是別的程式（例如使用者剛好點了 Slack）不算
+    # 「搶走焦點」＝前景變成 瞬間移動 外殼或它的引擎（預覽視窗用 orderFrontRegardless、不啟動 App）；前景是別的程式不算
     # front_is_ours：0 是我們的、1 不是、2 查不到前景——查不到不能當成「沒搶走」，當 FAIL
     front_is_ours; fo=$?
     ((fo == 2)) && { fail "m6 顯示預覽：查不到最前面的程式（lsappinfo 沒回 pid），無法判斷預覽視窗有沒有搶走前景"; return; }
     ((fo == 0)) && { fail "m6 顯示預覽：預覽視窗搶走了前景" "前景=$(front_app)"; return; }
     m6_front_note="；前景是 $(front_app)（不是外殼或引擎）"
   fi
-  # 預覽視窗開著：外殼與引擎都不能在 Dock 出現圖示（引擎的 OpenCV 視窗預設會把它變成一般 App，要靠 _make_accessory 改回來）
-  local sp; sp=$(app_pids | head -1)
+  # 預覽視窗開著：外殼與引擎都不能在 Dock 出現圖示（外殼 LSUIElement＋.accessory；引擎不開視窗）
   poll 20 0.25 no_dock_icon $ep && no_dock_icon $sp \
     || { fail "m6 顯示預覽（開）：Dock 出現了圖示（Foreground＝有圖示）" "$(dock_report $sp $ep)"; return; }
   menu_click 顯示預覽 || { fail "m6 顯示預覽：點不到「顯示預覽」（關）" "$(cat "$TMP/menu.err")"; return; }
   ok=0
   waitlog "^EVENT preview 0" "$STATUS" 40 && [[ "$(menu_mark 顯示預覽)" == "-" && "$(default_of preview)" == false ]] && ok=1
   ((ok)) || { fail "m6 顯示預覽（關）" "引擎確認=$(command grep -c '^EVENT preview 0' "$STATUS") 勾選=$(menu_mark 顯示預覽) defaults=$(default_of preview)"; return; }
-  if ! ((locked)) && ! poll 20 0.25 preview_win_gone $ep; then fail "m6 顯示預覽（關）：視窗還在" "視窗數=$(preview_windows $ep)"; return; fi
-  # 預覽關掉之後也一樣：沒有 Dock 圖示（引擎行程還在、只是視窗關了）
+  waitlog "^EVENT preview_window close" "$STATUS" 40 || { fail "m6 顯示預覽（關）：外殼沒有記錄視窗關閉（EVENT preview_window close）"; return; }
+  if ! ((locked)) && ! poll 20 0.25 preview_win_gone $sp; then fail "m6 顯示預覽（關）：視窗還在" "視窗數=$(preview_windows $sp)"; return; fi
+  # 預覽關掉之後也一樣：沒有 Dock 圖示、引擎沒有視窗
   no_dock_icon $ep && no_dock_icon $sp || { fail "m6 顯示預覽（關）：Dock 出現了圖示" "$(dock_report $sp $ep)"; return; }
-  pass "m6 顯示預覽：勾選 → 引擎確認 preview on、引擎行程（pid $ep）出現標題「Instant Transmission (preview)」的視窗、UserDefaults preview=true；取消 → 引擎確認 off、勾選取消、UserDefaults preview=false；開與關之後外殼（pid $sp）與引擎（pid $ep）都沒有 Dock 圖示（$(dock_report $sp $ep)）${m6_front_note}"
-  # 鎖定時驗不到的兩項獨立成一行 SKIP（不算通過）：前景沒被外殼／引擎搶走、關掉預覽後視窗真的消失
-  ((locked)) && skip "m6b 預覽視窗消失／不搶 Finder 前景" "（螢幕鎖定：loginwindow 在最前面；CGWindowList 在鎖定時不更新視窗移除——同一次實測裡 NSWindow orderOut+close 的對照視窗也一直顯示在螢幕上，所以無法判斷是引擎沒關還是清單沒更新；解鎖後重跑）"
+  [[ "$(engine_window_count $ep)" == 0 ]] || { fail "m6 顯示預覽（關）：引擎擁有視窗" "$(app_wins $ep | tr '\n' ';')"; return; }
+  pass "m6 顯示預覽：勾選 → 引擎確認 preview on、外殼（pid $sp）出現標題「瞬間移動 預覽」的視窗、畫面更新（seq $seqs）、引擎（pid $ep）擁有 0 個視窗、UserDefaults preview=true；取消 → 引擎確認 off、視窗消失、勾選取消、preview=false；開與關之後外殼與引擎都沒有 Dock 圖示（$(dock_report $sp $ep)）${m6_front_note}"
+  # 鎖定時驗不到的兩項獨立成一行 SKIP（不算通過）：前景沒被外殼／引擎搶走、視窗真的在螢幕上與消失
+  ((locked)) && skip "m6b 預覽視窗在螢幕上／消失／不搶 Finder 前景" "（螢幕鎖定：loginwindow 在最前面；CGWindowList 在鎖定時不更新視窗移除，無法判斷；解鎖後重跑）"
+}
+
+# ---------- m6b ----------
+# 使用者按預覽視窗的關閉鈕（AX 點 AXCloseButton）：視窗關、「顯示預覽」自動取消勾選、引擎收到 preview off
+case_m6b() {
+  screen_locked && { skip "m6b 用視窗關閉鈕關預覽" "（螢幕鎖定：AX 找不到視窗）"; return; }
+  local sp ep ok=0 offs0
+  sp=$(app_pids | head -1); ep=$(engine_pid)
+  offs0=$(count_lines "^EVENT preview 0" "$STATUS")
+  menu_click 顯示預覽 || { fail "m6b 預覽關閉鈕：點不到「顯示預覽」（開）" "$(cat "$TMP/menu.err")"; return; }
+  poll 40 0.25 preview_win_up $sp || { fail "m6b 預覽關閉鈕：視窗沒出現" "$(app_wins $sp | tr '\n' ';')"; return; }
+  click_preview_close || { fail "m6b 預覽關閉鈕：AX 按不到視窗的關閉鈕" "$(cat "$TMP/close.out")"; return; }
+  waitlog "^EVENT preview_window close" "$STATUS" 40 \
+    && poll 40 0.25 preview_win_gone $sp \
+    && [[ "$(default_of preview)" == false && "$(menu_mark 顯示預覽)" == "-" ]] && ok=1
+  ((ok)) || { fail "m6b 預覽關閉鈕：關了之後視窗還在、或勾選／設定沒取消" "視窗數=$(preview_windows $sp) 勾選=$(menu_mark 顯示預覽) defaults=$(default_of preview)"; return; }
+  poll 40 0.25 off_events_above $offs0 \
+    && no_dock_icon $sp && no_dock_icon $ep \
+    && pass "m6b 用視窗關閉鈕關預覽：視窗消失、勾選自動取消（preview=false）、引擎確認 preview off、沒有 Dock 圖示" \
+    || fail "m6b 預覽關閉鈕：引擎沒有收到 preview off、或出現 Dock 圖示" "引擎確認 off 次數=$(count_lines '^EVENT preview 0' "$STATUS")（之前 $offs0） $(dock_report $sp $ep)"
 }
 
 # ---------- m7 ----------
@@ -312,13 +360,13 @@ case_m9() {
          || fail "m9 選單「結束」" "App=$(app_pids | tr '\n' ' ') 引擎=$(engine_pids | tr '\n' ' ') 鎖=$(lock_state)"
 }
 
-# m1～m7 共用同一個 App 實例（照順序：每個案例接著上一個的狀態），m8 重開一個待命實例，m9 結束它。
+# m1～m7（含 m6b）共用同一個 App 實例（照順序：每個案例接著上一個的狀態），m8 重開一個待命實例，m9 結束它。
 # m1 起不來就整串跳過：後面全是連帶失敗，只會淹掉真正的原因。
 case_m1
 if has_app && has_engine; then
-  case_m2; case_m3; case_m4; case_m5; case_m6; case_m7
+  case_m2; case_m3; case_m4; case_m5; case_m6; case_m6b; case_m7
 else
-  for c in m2 m3 m4 m5 m6 m7; do fail "$c：前置失敗（m1 之後 App／引擎沒在跑）"; done
+  for c in m2 m3 m4 m5 m6 m6b m7; do fail "$c：前置失敗（m1 之後 App／引擎沒在跑）"; done
 fi
 case_m8; case_m9
 

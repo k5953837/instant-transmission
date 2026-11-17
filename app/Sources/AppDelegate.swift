@@ -19,6 +19,11 @@ enum Settings {
         get { d.bool(forKey: "preview") }
         set { d.set(newValue, forKey: "preview") }
     }
+    /// 第一次使用引導出現過了（第一次出現就記下，中途關掉也算）。
+    static var onboardingDone: Bool {
+        get { d.bool(forKey: "onboardingDone") }
+        set { d.set(newValue, forKey: "onboardingDone") }
+    }
 }
 
 let effectChoices: [(id: String, title: String)] = [
@@ -263,6 +268,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 主選單正在顯示（從狀態列圖示或 ⌃⌥⌘M 打開的都算）。
     private var menuOpen = false
     private let hud = HUDController()
+    // 原生預覽與第一次使用引導
+    private let previewFeed = PreviewFeed()
+    private lazy var previewWindow = PreviewWindowController(feed: previewFeed)
+    private var onboarding: OnboardingController?
+    /// 已經對引擎要求的預覽狀態（on／off）；需求 = 「顯示預覽」勾選 ∪ 引導第 2、3 步，見 syncPreview。
+    private var previewRequested = false
+    private var onboardingWantsPreview = false
 
     // 引擎與狀態
     private(set) var phase: Phase = .standby
@@ -303,12 +315,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         installTestControl()
         refresh()
 
-        if !CommandLine.arguments.dropFirst().contains("--login") { requestStart() }
+        previewWindow.onUserClose = { [weak self] in self?.previewWindowClosedByUser() }
+        if !CommandLine.arguments.dropFirst().contains("--login") {
+            let onboard = shouldAutoOnboard()
+            // 第一次使用且相機還沒授權：引擎等引導第 1 步授權後才啟動（不然引擎會自己跳系統詢問、或 no_camera 錯誤蓋在引導上）
+            if !(onboard && CameraAuth.status != .authorized) { requestStart() }
+            if onboard { showOnboarding() }
+        }
+    }
+
+    /// 啟動時要不要自動顯示引導：IT_TEST_ONBOARDING（force／skip）優先；沒設就看 onboardingDone（只有第一次顯示）。
+    /// 呼叫端已排除 `--login`（登入時啟動不打擾使用者）。
+    private func shouldAutoOnboard() -> Bool {
+        switch TestHooks.onboardingMode {
+        case "force": return true
+        case "skip": return false
+        default: return !Settings.onboardingDone   // 測試環境的設定存在獨立網域，所以乾淨網域＝第一次；測試的啟動輔助函式一律明確傳 skip
+        }
+    }
+
+    private func showOnboarding() {
+        if onboarding == nil { onboarding = OnboardingController(host: self, feed: previewFeed) }
+        onboarding?.present()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         // 手動打開 App ＝ 開始輸出（待命與錯誤才會動作，其他階段 requestStart 自己忽略）
         requestStart()
+        if onboarding?.isVisible == true { showOnboarding() }   // 引導還開著：移到最前面
         return false
     }
 
@@ -474,6 +508,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let cam = Settings.cameraName { args += ["--camera-name", cam] }
         args += ["--fx", Settings.fx]
         if Settings.preview { args.append("--preview") }
+        previewRequested = Settings.preview   // 啟動參數已帶 --preview；引導需要預覽的話，ready 之後 syncPreview 會補送
         args += suffixArgs
 
         let e = Engine()
@@ -510,6 +545,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         handle(event: ev)
+        if let name = ev["event"] as? String { onboarding?.handle(event: name, ev) }   // 外殼狀態更新完才轉給引導
     }
 
     private func engineExited(_ e: Engine, status: Int32) {
@@ -518,6 +554,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         engine = nil
+        teardownPreview()   // 引擎正常結束只刪檔、不送 preview on=false：視窗要自己收；「顯示預覽」的勾選留著，下次啟動再開
         switch phase {
         case .starting, .running:
             // 沒有先送致命錯誤就結束（崩潰、被殺、內部錯誤）：結束代碼只進記錄，畫面上是白話說明
@@ -555,6 +592,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         errorShort = nil
         errorDetail = nil
         bgHint = nil
+        teardownPreview()
+    }
+
+    /// 放掉預覽共享檔、收起預覽視窗（程式端收起，不算使用者關閉、不改「顯示預覽」勾選）。
+    private func teardownPreview() {
+        previewFeed.detach()
+        previewWindow.hide()
+        previewRequested = false
     }
 
     // MARK: 啟動提示（HUD）
@@ -569,6 +614,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func showHUD() {
+        if onboarding?.isVisible == true { return }   // 引導開著：它自己會講狀態，HUD 不蓋上去
         guard let c = hudContent(), hud.show(c) else { return }   // 沒有螢幕、沒真的顯示時不記 EVENT hud
         TestHooks.log("EVENT hud \(c.oneLine)")
     }
@@ -585,6 +631,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.needBg = !((ev["has_bg"] as? Bool) ?? true)
             }
             if entered { showHUD() }   // 手動開啟／選單開始／重新開啟／換鏡頭重啟都會到這裡；--login 待命不會
+            syncPreview()              // 啟動中送不出去的預覽需求（引導）在這裡補上
             return  // transition 已經 refresh
         case "state":
             if let s = ev["state"] as? String { engState = s; TestHooks.log("EVENT state \(s)") }
@@ -606,6 +653,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "fx", "preview":
             // 引擎確認收到：外殼狀態已在送指令時更新，這裡只留測試用記錄（沒設 IT_TEST_STATUS 時不做事）
             TestHooks.log("EVENT \(name) \(ev["fx"] ?? ev["on"] ?? "")")
+            if name == "preview" { handlePreviewEvent(ev) }
             return
         default:
             return  // bye：只是確認
@@ -643,6 +691,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             countdown = nil  // 倒數已結束；不清掉的話狀態會卡在「倒數 1」、重拍背景永遠停用
             bgHint = "背景沒存成功：確認磁碟空間後再按「\(Labels.rebg)」"
             refresh()
+        case "preview_failed":
+            NSLog("engine preview_failed: %@", msg)   // 引擎緊接著送 preview on=false；之後再要求（勾選／引導）才會重試
+            previewRequested = false
         case "bad_command":
             NSLog("engine bad_command: %@", msg)  // 外殼自己送錯指令，只留記錄，不打擾使用者
         default:
@@ -698,8 +749,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func togglePreview() {
         Settings.preview.toggle()
-        send(Settings.preview ? "preview on" : "preview off", allowStarting: true)
+        syncPreview()
+        if Settings.preview {
+            // 引擎已經在寫預覽檔（例如引導用著）：不會再有 on=true 事件，直接開視窗；否則等事件
+            if previewFeed.isAttached { previewWindow.show() }
+        } else {
+            previewWindow.hide()
+        }
         refresh()
+    }
+
+    /// 預覽的需求只由這裡決定：「顯示預覽」勾選 ∪ 引導需要。與已要求的狀態不同才送指令（啟動中也送，引擎會排在 stdin）；
+    /// 引擎不在（待命、錯誤）時什麼都不送、也不記成已要求，之後 ready 會再補。
+    private func syncPreview() {
+        let want = Settings.preview || onboardingWantsPreview
+        guard want != previewRequested, phase == .running || phase.kind == .starting, let e = engine else { return }
+        previewRequested = want
+        e.send(want ? "preview on" : "preview off")
+    }
+
+    /// 使用者按了預覽視窗的關閉鈕：取消勾選；引擎端是否關掉由 syncPreview 依需求決定（引導用著就不關）。
+    private func previewWindowClosedByUser() {
+        Settings.preview = false
+        syncPreview()
+        refresh()
+    }
+
+    /// 引擎的 `preview` 事件：on=true（含 path）→ 重新開檔＋mmap，勾選著就開視窗（不啟動 App）；on=false → 放掉映射、收視窗。
+    private func handlePreviewEvent(_ ev: [String: Any]) {
+        if (ev["on"] as? Bool) == true, let path = ev["path"] as? String {
+            previewFeed.attach(path: path)
+            if Settings.preview { previewWindow.show() }
+        } else {
+            previewFeed.detach()
+            previewWindow.hide()
+        }
     }
 
     @objc private func toggleLogin() {
@@ -738,7 +822,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let item = NSMenuItem()
             item.representedObject = arg == "auto" ? "" : arg
             pickCamera(item)
-        case "onboarding": onboardingAction()
+        case "onboarding":
+            switch arg {
+            case "": onboardingAction()
+            case "next": onboarding?.primaryAction()
+            case "keep": onboarding?.secondaryAction()
+            case "close": onboarding?.performUserClose()
+            default: NSLog("test: 不認得的 onboarding 指令 %@", arg)
+            }
+        case "preview":
+            if arg == "close" { previewWindow.performUserClose() } else { togglePreview() }
         case "popup": popUpMenuAtCursor()
         case "cancelmenu": menu.cancelTracking()
         case "quit": quitAction()
@@ -747,9 +840,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// 「使用教學…」：佔位。下一個任務會在這裡開第一次使用引導視窗；現在只留記錄給測試。
+    /// 「使用教學…」：開第一次使用引導（已經開著就移到最前面）。
     @objc private func onboardingAction() {
         TestHooks.log("EVENT onboarding_requested")
+        showOnboarding()
     }
 
     @objc private func quitAction() { NSApp.terminate(nil) }
@@ -976,6 +1070,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         loginItem.state = FileManager.default.fileExists(atPath: loginAgentURL.path) ? .on : .off
 
         updateStatusIcon()
+        onboarding?.hostChanged()
     }
 
     /// 選單列圖示：4 個 template 字形（assets/logo/menubar/*.pdf，建置時複製進 Resources），形狀區分狀態、不靠顏色。
@@ -1012,5 +1107,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)
         img?.isTemplate = true
         return img
+    }
+}
+
+// MARK: - 第一次使用引導需要的外殼狀態與動作
+
+extension AppDelegate: OnboardingHost {
+    var obRunning: Bool { phase == .running }
+    var obCountdown: Int? { countdown }
+    var obIsGone: Bool { isGone }
+    /// 引擎說有背景（ready 的 has_bg、或這次拍好了）；引擎還沒 ready 時不算。
+    var obHasBackground: Bool { phase == .running && !needBg }
+    var obProblem: String? {
+        switch phase {
+        case .error: return "遇到問題：\(errorShort ?? "發生錯誤")。到選單按「\(Labels.restart)」再試一次。"
+        case .standby: return "瞬間移動已停止。到選單按「開始」，再回到這裡。"
+        default: return nil
+        }
+    }
+    func obEnsureEngine() { requestStart() }
+    func obRequestRebg() { rebgAction() }
+    func obToggleVanish() { toggleVanish() }
+    func obWantsPreview(_ on: Bool) {
+        onboardingWantsPreview = on
+        syncPreview()
     }
 }

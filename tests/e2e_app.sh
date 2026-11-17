@@ -49,7 +49,7 @@ build_winlist "$WINLIST" || { echo "swiftc 編 winlist 失敗：$(cat "$WINLIST.
 launch_app() { # 用 LaunchServices 開（與使用者雙擊相同）；$STATUS 每次啟動換一個新檔
   STATUS="$TMP/status-$1"
   : > "$STATUS"
-  open -n --env "IT_DATA_DIR=$DATA" --env "IT_TEST_STATUS=$STATUS" "${LAUNCH_ENV[@]}" \
+  open -n --env "IT_DATA_DIR=$DATA" --env "IT_TEST_STATUS=$STATUS" --env IT_TEST_ONBOARDING=skip "${LAUNCH_ENV[@]}" \
        --env "IT_ENGINE_ARGS=--video-file $TMP/reel.mp4 --crop $CROP --hold $HOLD" "$APP"
 }
 wait_running() { waitlog "^PHASE running" "$STATUS" ${1:-120}; }   # 每 0.25 秒一次

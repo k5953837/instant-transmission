@@ -46,7 +46,7 @@ launch() {
   local tag=$1 data=$2 eargs=$3 look=$4; shift 4
   STATUS="$TMP/status-$tag"; : > "$STATUS"
   local appargs=(); (($#)) && appargs=(--args "$@")
-  open -n --env "IT_DATA_DIR=$data" --env "IT_TEST_STATUS=$STATUS" --env "IT_TEST_HUD_HOLD=40" --env "IT_TEST_APPEARANCE=$look" \
+  open -n --env "IT_DATA_DIR=$data" --env "IT_TEST_STATUS=$STATUS" --env "IT_TEST_HUD_HOLD=40" --env "IT_TEST_APPEARANCE=$look" --env IT_TEST_ONBOARDING=skip \
        --env "IT_ENGINE_ARGS=$eargs" "$APP" "${appargs[@]}"
   poll 120 0.25 has_app || return 1
   PID=$(app_pids | head -1)

@@ -3,7 +3,7 @@ import AppKit
 /// 測試專用的外掛點。控制通道等主要功能只有 `IT_TEST_CONTROL=<fifo 路徑>` 有設時才啟用；
 /// 下面列的其他 IT_* 環境變數各自生效。全部都沒設時整個檔案不影響外殼行為。
 ///
-/// - 控制通道：外殼從 FIFO 讀一行一個指令（`start`／`stop`／`toggle`／`camera <名稱|auto>`／`popup`／`cancelmenu`／`reopen`／`onboarding`／`quit`），
+/// - 控制通道：外殼從 FIFO 讀一行一個指令（`start`／`stop`／`toggle`／`camera <名稱|auto>`／`popup`／`cancelmenu`／`reopen`／`preview`／`onboarding`／`quit`，後面兩組見下），
 ///   由 AppDelegate 轉成與選單項目相同的動作方法，這裡只負責讀行、排到主執行緒。
 /// - 狀態檔：`IT_TEST_STATUS=<檔案>` 有設時，每次階段轉換與關鍵事件都附加寫一行（最後一行 PHASE 就是現況）。
 /// - 啟用時外殼不會去結束真正的 OBS、設定改存獨立的 UserDefaults 網域、也略過「已有另一個實例」檢查。
@@ -17,7 +17,19 @@ import AppKit
 /// - `IT_TEST_STATUS=<檔案>`：沒設 IT_TEST_CONTROL 也會寫狀態檔（只觀察、不改變外殼行為）。
 ///   啟動提示（HUD）顯示時寫 `EVENT hud <一行文字>`，⌃⌥⌘M／`popup` 叫出選單時寫 `EVENT popup`，主選單關閉時寫 `EVENT menu_closed`。
 /// - `IT_TEST_HUD_HOLD=<秒>`：覆蓋 HUD 的停留秒數（截圖用，免得 2.2 秒內來不及抓）。
-/// - `IT_TEST_APPEARANCE=dark|light`：只把這個 App 自己的視窗（選單、HUD）改成深色／淺色，不動系統外觀。
+/// - `IT_TEST_APPEARANCE=dark|light`：只把這個 App 自己的視窗（選單、HUD、預覽、引導）改成深色／淺色，不動系統外觀。
+/// - `IT_TEST_ONBOARDING=force|skip`：force＝啟動時一定顯示第一次使用引導；skip＝一定不顯示（`--login` 啟動兩者都不顯示）。
+///   沒設時只在第一次手動啟動（沒有 `--login`、`onboardingDone` 沒記過）顯示；測試用的設定存在獨立網域，乾淨網域就是「第一次」，
+///   所以測試的啟動輔助函式（lifecycle_test、e2e_app、e2e_menu、shots_ui）一律明確傳 skip，免得引導視窗干擾既有案例。
+/// - `IT_TEST_CAMERA_AUTH=authorized|denied|notDetermined`：**只有 IT_TEST_CONTROL 啟用時**才生效；引導第 1 步的相機權限
+///   改用這個值，「允許相機」「打開系統設定」只寫 EVENT、不會真的跳系統視窗（notDetermined 按下去視為授權）。
+///
+/// 預覽與引導寫進狀態檔的事件：`EVENT preview_window open|close`、`EVENT preview_frame <seq>`（每 15 幀一次，含第一幀）、
+/// `EVENT onboarding step <n>`／`success`（第 3 步偵測到 gone）／`done`（按「完成」）／`close`（視窗關閉，含中途關）／
+/// `request_camera`／`open_settings`（相機權限動作被模擬時）。
+/// 控制通道另有：`preview`（等於選單「顯示預覽」）、`preview close`（等於使用者按預覽視窗的關閉鈕）、
+/// `onboarding`（等於選單「使用教學…」）、`onboarding next`（目前這步的主要按鈕）、`onboarding keep`（第 2 步「沿用現有背景」）、
+/// `onboarding close`（使用者按關閉鈕）。
 enum TestHooks {
     private static let env = ProcessInfo.processInfo.environment
     /// 環境變數有設且非空才算數。
@@ -38,6 +50,9 @@ enum TestHooks {
         default: return nil
         }
     }()
+    /// `force`／`skip`／nil（見上面的說明）。
+    static let onboardingMode = envPath("IT_TEST_ONBOARDING")
+    static let cameraAuthOverride: String? = enabled ? envPath("IT_TEST_CAMERA_AUTH") : nil
     static let engineOverride = envPath("IT_ENGINE")
     static let engineArgs: [String] = (envPath("IT_ENGINE_ARGS") ?? "").split(separator: " ").map(String.init)
     /// 設定要不要存到獨立的 UserDefaults 網域（不碰使用者真的設定）。

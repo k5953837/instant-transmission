@@ -87,7 +87,7 @@ final class MangaTileView: NSView {
     override var allowsVibrancy: Bool { false }
 
     /// 每條集中線：(中心角偏移 0…1 個間距, 半寬角度)。長短交錯，看起來像手畫、其實固定。
-    private static let wedges: [(offset: CGFloat, half: CGFloat)] = [
+    static let wedges: [(offset: CGFloat, half: CGFloat)] = [
         (0.00, 0.085), (0.12, 0.050), (-0.10, 0.100), (0.05, 0.060), (-0.04, 0.090), (0.14, 0.055),
         (-0.12, 0.095), (0.02, 0.070), (0.10, 0.100), (-0.06, 0.050), (0.08, 0.085), (-0.14, 0.065),
         (0.04, 0.095), (-0.02, 0.055), (0.12, 0.090), (-0.08, 0.070),

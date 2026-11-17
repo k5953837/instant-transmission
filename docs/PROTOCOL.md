@@ -121,6 +121,9 @@ engine --control --data-dir <DIR> [--camera-name <名稱片段>] [--fx manga|gok
   4. 重讀 `seq`：與第 1 步相等 → 接受這一幀；不相等 → 丟掉（或重試，見上面的讀取端流程）。
   - Python 寫入端是 best-effort：它在像素寫完之後才對 `seq` 做一次對齊的 8 bytes 寫入，但 Python 下不了 release barrier，所以**不靠順序保證正確性**，靠的是上述的 `seq` 前後再驗證。極少數情況下仍可能讀到壞的一幀（例如寫入端的 `seq` 被看見得比像素早），那只是畫面上偶發的瑕疵，下一幀就會蓋掉，外殼不必特別處理。
 
+外殼的讀取端實作在 `app/Sources/PreviewWindow.swift`（`PreviewReader`：開檔驗檔頭、mmap、上面四步；`PreviewFeed`：15 fps 計時器、`.common` 模式）；
+`app/tests/preview_reader_check.sh <reel.mp4>` 用真引擎驗證它（seq 遞增、畫面非純色、`preview off` 刪檔後不當）。
+
 ### 建 CGImage
 
 `CGBitmapInfo = byteOrder32Little + noneSkipFirst`（`CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue`）、`bitsPerComponent 8`、`bitsPerPixel 32`、`bytesPerRow = stride`、色彩空間 sRGB。Alpha 恆為 255，所以 premultiplied 與否沒差別。

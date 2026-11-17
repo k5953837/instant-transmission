@@ -7,6 +7,8 @@ import AppKit
 //   swiftc -parse-as-library -target arm64-apple-macos26.0 -framework AppKit -framework AVFoundation -framework Carbon \
 //     $(ls app/Sources/*.swift | grep -v main.swift) app/tests/render_ui.swift -o build/render_ui
 //   build/render_ui build/shots/r2-offscreen assets/logo/menubar
+// 預覽格與引導各步驟也在這裡畫：先用 SyntheticPreview 寫一個符合 docs/PROTOCOL.md 排版的共享檔，
+// 再走真正的 PreviewReader／PreviewFeed 讀出來（所以順便驗證讀取端的通道順序與上下方向）。
 //
 // 毛玻璃（NSVisualEffectView）離屏畫不出模糊效果，所以這裡只畫「毛玻璃上面的那一層」，
 // 底下鋪一個純色當桌布。底色取自真實視窗截圖（build/shots/r3：淺色選單 #C0C0C0、淺色 HUD #D8D8DA、深色 HUD #909092、
@@ -30,6 +32,8 @@ enum RenderUI {
         renderHUD(outDir, &report)
         renderMenu(outDir, &report)
         renderGlyphs(outDir)
+        renderPreview(outDir, &report)
+        renderOnboarding(outDir, &report)
         print(report.joined(separator: "\n"))
     }
 
@@ -202,6 +206,185 @@ enum RenderUI {
         }
     }
 
+
+    // MARK: 合成預覽檔（照 docs/PROTOCOL.md 排版寫一個 seq=1 的共享檔）
+
+    enum SyntheticPreview {
+        static let w = 640, h = 360
+
+        /// 牆面：藍色由左往右變亮、綠色由上往下變亮（讀取端若通道順序或上下顛倒，畫出來的色彩方向會不對）；
+        /// person＝畫一個人像（頭＋肩），handUp＝手舉到眉心。
+        static func pixels(person: Bool, handUp: Bool) -> [UInt8] {
+            var buf = [UInt8](repeating: 0, count: w * 4 * h)
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+            let info = CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+            buf.withUnsafeMutableBytes { raw in
+                guard let ctx = CGContext(data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                          space: cs, bitmapInfo: info) else { return }
+                func c(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat) -> CGColor { CGColor(srgbRed: r, green: g, blue: b, alpha: 1) }
+                let grad = CGGradient(colorsSpace: cs, colors: [c(0.36, 0.28, 0.22), c(0.36, 0.28, 0.70)] as CFArray, locations: [0, 1])!
+                ctx.drawLinearGradient(grad, start: .zero, end: CGPoint(x: CGFloat(w), y: 0), options: [])
+                let vg = CGGradient(colorsSpace: cs, colors: [c(0, 0, 0), c(0, 0.42, 0)] as CFArray, locations: [0, 1])!
+                ctx.setBlendMode(.plusLighter)
+                ctx.drawLinearGradient(vg, start: .zero, end: CGPoint(x: 0, y: CGFloat(h)), options: [])   // y 向上：頂端最綠
+                ctx.setBlendMode(.normal)
+                // 一點牆面細節（書櫃的橫條），讓畫面不是純漸層
+                ctx.setFillColor(c(0.2, 0.2, 0.24).copy(alpha: 0.35)!)
+                for i in 0..<5 { ctx.fill(CGRect(x: 40, y: 210 + CGFloat(i) * 26, width: 140, height: 6)) }
+                if person {
+                    ctx.setFillColor(c(0.13, 0.13, 0.17))
+                    ctx.fillEllipse(in: CGRect(x: 160, y: -120, width: 320, height: 270))   // 肩
+                    ctx.setFillColor(c(0.86, 0.66, 0.56))
+                    ctx.fillEllipse(in: CGRect(x: 270, y: 150, width: 100, height: 118))    // 臉
+                    ctx.setFillColor(c(0.17, 0.12, 0.10))
+                    ctx.fillEllipse(in: CGRect(x: 264, y: 218, width: 112, height: 58))     // 頭髮
+                    if handUp {
+                        ctx.setFillColor(c(0.86, 0.66, 0.56))
+                        ctx.fill(CGRect(x: 318, y: 214, width: 9, height: 64))
+                        ctx.fill(CGRect(x: 330, y: 214, width: 9, height: 60))
+                        ctx.fillEllipse(in: CGRect(x: 312, y: 176, width: 34, height: 44))
+                    }
+                }
+            }
+            return buf
+        }
+
+        /// 寫檔：header 64 bytes、兩個槽；seq=1 → 內容放槽 1，其餘留 0。
+        static func write(to url: URL, state: UInt32, progress: Float = 0, countdown: UInt32 = 0, person: Bool = true, handUp: Bool = false) {
+            let stride = w * 4
+            let slot = 32 + stride * h
+            var d = Data(count: 64 + 2 * slot)
+            func put32(_ off: Int, _ v: UInt32) { d.replaceSubrange(off..<off + 4, with: withUnsafeBytes(of: v.littleEndian) { Data($0) }) }
+            func put64(_ off: Int, _ v: UInt64) { d.replaceSubrange(off..<off + 8, with: withUnsafeBytes(of: v.littleEndian) { Data($0) }) }
+            put32(0, 0x5650_5449); put32(4, 1); put32(8, UInt32(w)); put32(12, UInt32(h)); put32(16, UInt32(stride))
+            put32(20, 1); put32(24, UInt32(slot)); put32(28, 64)
+            put64(32, 1); put32(40, 1)
+            let base = 64 + slot   // 槽 1
+            put32(base, state); put32(base + 4, progress.bitPattern); put32(base + 8, countdown)
+            put64(base + 16, UInt64(Date().timeIntervalSince1970 * 1000))
+            d.replaceSubrange(base + 32..<base + 32 + stride * h, with: pixels(person: person, handUp: handUp))
+            try? d.write(to: url)
+        }
+    }
+
+    /// 用真正的 PreviewReader／PreviewFeed 讀 synthetic 檔，回傳 (feed, 讀到的畫面)。
+    static func makeFeed(_ file: URL, state: UInt32, progress: Float = 0, countdown: UInt32 = 0, person: Bool = true, handUp: Bool = false) -> PreviewFeed {
+        SyntheticPreview.write(to: file, state: state, progress: progress, countdown: countdown, person: person, handUp: handUp)
+        let feed = PreviewFeed()
+        _ = feed.attach(path: file.path)
+        return feed
+    }
+
+    // MARK: 預覽格（狀態列、倒數、集氣、等待）
+
+    static let windowBGs: [(String, UInt32)] = [("ECECEC", 0xECECEC), ("FFFFFF", 0xFFFFFF)]
+    static let windowBGsDark: [(String, UInt32)] = [("2B2B2D", 0x2B2B2D), ("1E1E1E", 0x1E1E1E)]
+
+    static func renderPreview(_ out: URL, _ report: inout [String]) {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("it-render-preview-\(getpid()).bin")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        struct C { let name: String; let state: UInt32; let progress: Float; let cd: UInt32; let person: Bool; let hand: Bool; let waiting: Bool }
+        let cases = [
+            C(name: "preview-live", state: 0, progress: 0, cd: 0, person: true, hand: false, waiting: false),
+            C(name: "preview-charging", state: 1, progress: 0.62, cd: 0, person: true, hand: true, waiting: false),
+            C(name: "preview-gone", state: 3, progress: 0, cd: 0, person: false, hand: false, waiting: false),
+            C(name: "preview-countdown", state: 5, progress: 0, cd: 3, person: true, hand: false, waiting: false),
+            C(name: "preview-waiting", state: 0, progress: 0, cd: 0, person: true, hand: false, waiting: true),
+        ]
+        for c in cases {
+            for (ap, tag, bgs) in [(aqua, "light", windowBGs), (dark, "dark", windowBGsDark)] {
+                for (i, (bgName, bg)) in bgs.enumerated() {
+                    let panel = PreviewPanelView()
+                    panel.frame = NSRect(x: 0, y: 0, width: 640, height: 360 + PreviewStatusStrip.height)
+                    if !c.waiting {
+                        let feed = makeFeed(tmp, state: c.state, progress: c.progress, countdown: c.cd, person: c.person, handUp: c.hand)
+                        feed.register(panel)
+                        if i == 0, tag == "light" {
+                            let f = feed.latest
+                            report.append("READER \(c.name) seq=\(f?.seq ?? 0) state=\(f?.state ?? 99) \(f?.width ?? 0)x\(f?.height ?? 0) 左上=\(px(f, 4, 4)) 右上=\(px(f, 635, 4)) 左下=\(px(f, 4, 355)) 右下=\(px(f, 635, 355)) (期望：右側比左側藍、下側比上側…見 shot)")
+                        }
+                    } else {
+                        panel.reset()
+                    }
+                    let name = i == 0 ? "\(c.name)-\(tag)" : "\(c.name)-\(tag)-bg\(bgName)"
+                    let r = render(panel, appearance: ap, backdrop: Palette.hex(bg), pad: 0, file: out.appendingPathComponent("\(name).png"))
+                    for tf in textFields(in: panel) where !tf.stringValue.isEmpty {
+                        let cr = contrast(r, region: r.region(of: tf, in: panel))
+                        report.append(String(format: "CONTRAST %@ bg=#%@ [%@] %.2f", name, bgName, tf.stringValue as CVarArg, cr))
+                    }
+                }
+            }
+        }
+    }
+
+    /// 畫面上某個像素（影像座標：左上為原點）的 (r,g,b)。
+    static func px(_ f: PreviewFrame?, _ x: Int, _ y: Int) -> String {
+        guard let img = f?.image, let data = img.dataProvider?.data, let p = CFDataGetBytePtr(data) else { return "-" }
+        let o = y * img.bytesPerRow + x * 4   // BGRA
+        return "(r\(p[o + 2]) g\(p[o + 1]) b\(p[o]))"
+    }
+
+    // MARK: 引導各步驟
+
+    final class StubHost: OnboardingHost {
+        var obRunning = true, obIsGone = false, obHasBackground = false
+        var obCountdown: Int?
+        var obProblem: String?
+        func obEnsureEngine() {}
+        func obRequestRebg() {}
+        func obToggleVanish() {}
+        func obWantsPreview(_ on: Bool) {}
+    }
+
+    static func renderOnboarding(_ out: URL, _ report: inout [String]) {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("it-render-onboarding-\(getpid()).bin")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        struct C {
+            let name: String; var model: OnboardingModel
+            let state: UInt32; let progress: Float; let cd: UInt32; let person: Bool; let hand: Bool
+        }
+        func m(_ step: Int, _ f: (inout OnboardingModel) -> Void) -> OnboardingModel { var x = OnboardingModel(); x.step = step; f(&x); return x }
+        let cases = [
+            C(name: "onboarding-1-ask", model: m(1) { $0.camera = .notDetermined }, state: 0, progress: 0, cd: 0, person: true, hand: false),
+            C(name: "onboarding-1-denied", model: m(1) { $0.camera = .denied }, state: 0, progress: 0, cd: 0, person: true, hand: false),
+            C(name: "onboarding-2-ready", model: m(2) { $0.engineReady = true; $0.camera = .authorized }, state: 0, progress: 0, cd: 0, person: true, hand: false),
+            C(name: "onboarding-2-keepbg", model: m(2) { $0.engineReady = true; $0.hasBackground = true; $0.camera = .authorized }, state: 0, progress: 0, cd: 0, person: true, hand: false),
+            C(name: "onboarding-2-countdown", model: m(2) { $0.engineReady = true; $0.countdown = 3; $0.camera = .authorized }, state: 5, progress: 0, cd: 3, person: true, hand: false),
+            C(name: "onboarding-3-try", model: m(3) { $0.engineReady = true; $0.camera = .authorized }, state: 1, progress: 0.55, cd: 0, person: true, hand: true),
+            C(name: "onboarding-3-success", model: m(3) { $0.engineReady = true; $0.succeeded = true; $0.camera = .authorized }, state: 3, progress: 0, cd: 0, person: false, hand: false),
+        ]
+        for c in cases {
+            for (ap, tag, bgs) in [(aqua, "light", windowBGs), (dark, "dark", windowBGsDark)] {
+                for (i, (bgName, bg)) in bgs.enumerated() {
+                    let panel = PreviewPanelView(inset: 18)
+                    let feed = makeFeed(tmp, state: c.state, progress: c.progress, countdown: c.cd, person: c.person, handUp: c.hand)
+                    feed.register(panel)
+                    let content = OnboardingContentView(panel: panel)
+                    content.apply(c.model)
+                    let name = i == 0 ? "\(c.name)-\(tag)" : "\(c.name)-\(tag)-bg\(bgName)"
+                    let r = render(content, appearance: ap, backdrop: Palette.hex(bg), pad: 0, file: out.appendingPathComponent("\(name).png"))
+                    for tf in textFields(in: content) where !tf.stringValue.isEmpty {
+                        let cr = contrast(r, region: r.region(of: tf, in: content))
+                        report.append(String(format: "CONTRAST %@ bg=#%@ [%@] %.2f", name, bgName, tf.stringValue.prefix(22) as CVarArg, cr))
+                    }
+                    for b in buttons(in: content) where !b.isBordered && !b.isHidden {
+                        let cr = contrast(r, region: r.region(of: b, in: content))
+                        report.append(String(format: "CONTRAST %@ bg=#%@ [按鈕：%@] %.2f", name, bgName, b.title as CVarArg, cr))
+                    }
+                }
+            }
+        }
+    }
+
+    static func buttons(in v: NSView) -> [NSButton] {
+        var out: [NSButton] = []
+        for s in v.subviews {
+            if let b = s as? NSButton { out.append(b) }
+            out += buttons(in: s)
+        }
+        return out
+    }
+
     // MARK: 渲染與量測
 
     struct Rendered {
@@ -209,7 +392,10 @@ enum RenderUI {
         let height: CGFloat
         func region(of v: NSView, in root: NSView) -> NSRect {
             let f = v.convert(v.bounds, to: root)
-            // 轉成像素座標（左上為原點）
+            // 轉成像素座標（左上為原點）；root 是翻轉座標（引導內容）時 y 本來就是由上往下
+            if root.isFlipped {
+                return NSRect(x: f.minX * RenderUI.scale, y: f.minY * RenderUI.scale, width: f.width * RenderUI.scale, height: f.height * RenderUI.scale)
+            }
             return NSRect(x: f.minX * RenderUI.scale, y: (height - f.maxY) * RenderUI.scale,
                           width: f.width * RenderUI.scale, height: f.height * RenderUI.scale)
         }
