@@ -55,7 +55,11 @@ menu_id() { menu_win "$1" | awk '{print $1; exit}'; }
 # launch <標籤> <資料夾> <引擎參數> <外觀> [App 參數…]
 # 呼叫前可設（launch 結束後自動還原）：ONB（IT_TEST_ONBOARDING，預設 skip）、CAMAUTH（IT_TEST_CAMERA_AUTH）、ENGINE（IT_ENGINE：換引擎，引擎參數變成直譯器參數）、
 # CTL=1（開控制通道 FIFO，之後用 ctl "<指令>" 驅動：toggle／preview／onboarding next…）。
-# 啟動前清掉測試網域（上一次的 onboardingDone／顯示預覽不會漏到這一次）；也記下這次多出來的選單列圖示視窗（ITEM_LINE：id pid x y w h onscreen）。
+# 啟動前清掉測試網域（上一次的 onboardingDone／顯示預覽不會漏到這一次）；也記下這次多出來的選單列圖示視窗 ID（ITEM_ID）。
+# 只比「視窗 ID」：整行比對時，別的 App 的圖示只要位置、寬度或在不在螢幕上變了（時鐘、網速計、被新圖示擠動）也會被當成「新的」，會截到別人的圖示。
+# 剛好多出一個新 ID 才認；零個或多個（同時有別的 App 加圖示、多螢幕各一份）就留空，shot_item 改用字形條。
+new_item_ids() { "$ITEMS" | awk '{print $1}' | sort | comm -13 "$TMP/items-before" -; }
+new_item_seen() { [[ -n "$(new_item_ids)" ]]; }
 launch() {
   local tag=$1 data=$2 eargs=$3 look=$4; shift 4
   STATUS="$TMP/status-$tag"; : > "$STATUS"
@@ -71,17 +75,22 @@ launch() {
     xenv+=(--env "IT_TEST_CONTROL=$FIFO")
   fi
   ONB=; CAMAUTH=; ENGINE=; CTL=0
-  "$ITEMS" | sort > "$TMP/items-before"
+  ITEM_ID=
+  "$ITEMS" | awk '{print $1}' | sort > "$TMP/items-before"
   open -n --env "IT_DATA_DIR=$data" --env "IT_TEST_STATUS=$STATUS" --env "IT_TEST_HUD_HOLD=40" --env "IT_TEST_APPEARANCE=$look" "${xenv[@]}" \
        --env "IT_ENGINE_ARGS=$eargs" "$APP" "${appargs[@]}"
   poll 120 0.25 has_app || return 1
   PID=$(app_pids | head -1)
-  sleep 1
-  ITEM_LINE=$("$ITEMS" | sort | comm -13 "$TMP/items-before" - | head -1)
+  local fresh=()
+  poll 12 0.25 new_item_seen && { sleep 0.5; fresh=(${(f)"$(new_item_ids)"}); }   # 等一下再數：多螢幕時其他份可能稍後才出現
+  (( ${#fresh} == 1 )) && ITEM_ID=$fresh[1]
+  return 0
 }
 ctl() { print -r -- "$1" >&9; }
 shoot() { # shoot <id> <檔名>：只截這個視窗。偶爾會截成 1x 的縮小圖（視窗剛換螢幕縮放時）：寬度不到視窗點數寬的 2 倍就重截（最多 4 次）
   local w px try
+  # 沒有視窗 ID（例如 hud_id／menu_id 在視窗剛好消失時印空字串）就不截：絕不讓 screencapture 拿到空的或非數字的 -l
+  [[ $1 == <1-> ]] || { echo "  沒有視窗 ID，不截 $2"; return 1; }
   w=$(app_wins "$PID" | awk -v id="$1" '$1 == id {print $7; exit}')
   for try in 1 2 3 4; do
     screencapture -x -o -l "$1" "$OUT/$2" || { echo "  截圖失敗 $2"; return 1; }
@@ -111,11 +120,11 @@ shot_menu() {
   key_esc
   poll 20 0.25 no_menu_win $PID || { echo "  Esc 後選單還在"; menu_cancel; }
 }
-# shot_item <狀態>：截選單列圖示本身（ITEM_LINE 的視窗）。圖示在螢幕上才截；被擠出螢幕（onscreen=0 或 x<0）就回 1、記下要用字形條代替。
+# shot_item <狀態>：截選單列圖示本身（ITEM_ID 的視窗）。圖示在螢幕上才截；被擠出螢幕（onscreen=0 或 x<0）就回 1、記下要用字形條代替。
 GLYPH_FALLBACK=0
 item_on() { "$ITEMS" | awk -v id="$1" '$1 == id && $7 == 1 && $3 >= 0 {f = 1} END {exit !f}'; }   # 圖示視窗現在在螢幕上（選單列上的位置會隨其他圖示增減變動，所以每次都重查）
 shot_item() {
-  local id; id=${${(s: :)ITEM_LINE}[1]}
+  local id=$ITEM_ID
   if [[ -n $id ]] && poll 8 0.25 item_on $id; then shoot "$id" "glyph-$1$SUF.png"
   else GLYPH_FALLBACK=1; echo "  選單列圖示不在螢幕上（$1：$("$ITEMS" | awk -v id="${id:-0}" '$1 == id' | head -1)），改用字形條"; return 1; fi
 }
