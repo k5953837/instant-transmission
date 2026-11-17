@@ -4,6 +4,7 @@
 # 用法：tests/e2e_app.sh <reel.mp4>      （先跑 scripts/build_app.sh；測試期間不要用 OBS Virtual Camera）
 # 環境變數：E2E_PLATE_BGR="b g r"  背景板顏色（預設綠色 "40 170 40"）；故意設成非綠色可看 b／c 變紅。
 # 案例：a 啟動／選單列圖示／實際輸出  b 真手勢消失  c 真熱鍵切換（螢幕鎖定時 SKIP）  d 選單「結束」  e 外殼被 kill -9
+#       （執行順序 a b d c e g f；c 另開一次 --hold 999 的 App，與影片手勢隔離）
 #       g 啟動提示（HUD）＋真熱鍵 ⌃⌥⌘M 在游標處叫出選單＋選單開著時請 App 結束（螢幕鎖定時 SKIP；在 f 之前跑，讓 f 的記錄檔檢查涵蓋它）  f 記錄檔乾淨
 # 不碰真的資料夾（IT_DATA_DIR）與登入項目；結束時收掉自己開的 App 與引擎、刪暫存。
 cd "${0:A:h}/.."
@@ -19,6 +20,7 @@ DATA="$TMP/data"
 STATUS="$TMP/status"
 UP=0
 LAUNCH_ENV=()   # launch_app 額外帶的 --env 參數（g 用它放大 HUD 停留時間）
+HOLD=0.4        # 引擎 --hold（手勢要維持幾秒才算）：a／b／e／g 用 0.4 讓影片的真手勢有效；c 用 999 讓手勢偵測實質關閉
 
 OWNED=0   # 事前檢查通過後才設 1：檢查沒過（使用者自己的 App／引擎在跑）時，清理絕不能去結束它們
 cleanup() {
@@ -48,7 +50,7 @@ launch_app() { # 用 LaunchServices 開（與使用者雙擊相同）；$STATUS 
   STATUS="$TMP/status-$1"
   : > "$STATUS"
   open -n --env "IT_DATA_DIR=$DATA" --env "IT_TEST_STATUS=$STATUS" "${LAUNCH_ENV[@]}" \
-       --env "IT_ENGINE_ARGS=--video-file $TMP/reel.mp4 --crop $CROP --hold 0.4" "$APP"
+       --env "IT_ENGINE_ARGS=--video-file $TMP/reel.mp4 --crop $CROP --hold $HOLD" "$APP"
 }
 wait_running() { waitlog "^PHASE running" "$STATUS" ${1:-120}; }   # 每 0.25 秒一次
 hotkey() { finder_to_front && chord 17; }   # 真的按 ⌃⌥⌘T（key code 17 = T），Finder 在最前面
@@ -95,18 +97,22 @@ case_b() {
 }
 
 # ---------- c ----------
-# 影片每 23.6 秒循環、手勢在約 2.4 與 6.4 秒：等「回來」完成後那段約 18 秒沒有手勢，熱鍵就在那段時間按。
+# 影片的真手勢會在讀回中途改變狀態，所以 c 不跟 a／b 共用同一次啟動：在 d 之後另開一次 App、--hold 999（手勢偵測實質關閉），
+# 狀態只會被熱鍵改變，不靠任何時間窗。跑完自己收掉（e 會重新啟動）。
 case_c() {
-  ((UP)) || { fail "c 真熱鍵：前置失敗（App 沒起來）"; return; }
   local attempt base ok=0 why="" tried="" BGR1 BGR2
   # 螢幕鎖定時 loginwindow 是最前面，系統不會把按鍵交給熱鍵（實測：鎖定中連按 6 次 ⌃⌥⌘T，App 沒有任何狀態變化），
   # 按了也是白按：這個案例驗不到，略過（不算通過也不算失敗）。
   if screen_locked; then skip "c 真熱鍵" "（螢幕鎖定：系統不會把按鍵交給熱鍵）"; return; fi
+  HOLD=999
+  launch_app c
+  HOLD=0.4
+  poll 120 0.25 has_app
+  if ! has_app; then fail "c 真熱鍵：App 行程沒出現"; return; fi
+  if ! wait_running 120; then fail "c 真熱鍵：30 秒內沒進入執行中" "$(tail -3 "$STATUS" | tr '\n' ';')"; kill_owned_app; wait_all_gone; return; fi
+  if ! wait_last live 30; then fail "c 真熱鍵：沒有進入 live"; kill_owned_app; wait_all_gone; return; fi
   for attempt in 1 2 3; do
     ((attempt > 1)) && tried="$tried [第 $((attempt - 1)) 次：$why]"
-    base=$(state_count returning)
-    if ! wait_count returning $base 45; then why="等不到影片手勢的『回來』（安靜時段）"; continue; fi
-    wait_last live 20 || { why="回來後沒有回到 live"; continue; }
     # 消失
     base=$(state_count gone)
     hotkey || { why="Finder 沒有成為最前面的程式"; continue; }
@@ -123,6 +129,7 @@ case_c() {
     if ! BGR2=$(is_live "$TMP/c2.jpg" 2>&1); then why="熱鍵回來後讀回不是真實畫面 $BGR2"; ok=-1; break; fi
     ok=1; why="消失 $BGR1、回來 $BGR2"; break
   done
+  kill_owned_app; wait_all_gone || why="$why（收尾：App／引擎沒收乾淨）"
   ((ok == 1)) && pass "c 真熱鍵：按 ⌃⌥⌘T → 消失（綠）→ 再按回來（真實畫面）（$why）" || fail "c 真熱鍵" "$why$tried"
 }
 
@@ -224,7 +231,7 @@ case_g() {
   pass "g HUD 與 ⌃⌥⌘M：ready 後 EVENT hud「${hud#EVENT hud }」、HUD 視窗在螢幕上、焦點沒被搶（$front_note）、外殼沒有 Dock 圖示（$dock_note）；按 ⌃⌥⌘M → EVENT popup、選單視窗在螢幕上（id/layer/onscreen/ondisplay/x/y/w/h = $win）；Esc → 選單關閉；選單開著時 quit_app.sh 在 $(printf %.1f $q_dt) 秒內結束（上限 6 秒；SIGTERM 收掉）、App／引擎／鎖都收乾淨"
 }
 
-case_a; case_b; case_c; case_d; case_e; case_g; case_f
+case_a; case_b; case_d; case_c; case_e; case_g; case_f
 
 echo "----"
 finish "ALL PASS" "$FAILS FAIL"
