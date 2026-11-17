@@ -20,40 +20,55 @@ mkbg() {
 # 對比壓到 30% 約 14、壓到 15% 約 7、漸層加邊緣的合成圖 45；純色板／全黑 0、黑畫面加感光雜訊 0.1、全隨機雜訊 2.5（縮圖平均掉了）。
 # 5 落在「近乎單色」（≤ 3）與「對比很低的真實畫面」（≥ 7）之間。要調就改這一個地方。
 LIVE_STD_MIN=5
+# OBS_PLACEHOLDER_MAD_MAX：跟「OBS 待機圖」參考圖的平均絕對差（64x36、BGR 三通道、0～255 尺度）低於它，就當成是待機圖（結束碼 5）。
+# 沒有引擎在餵虛擬鏡頭時，OBS Virtual Camera 會輸出自己的待機圖（深藍底、OBS 標誌、劃叉鏡頭圖示）；它的亮度標準差約 24.7，
+# 會被 LIVE_STD_MIN 誤判成有紋理的真實畫面，所以要另外用參考圖比對。參考圖＝tests/fixtures/obs_placeholder_64x36.png（沒有引擎時用 grab 讀回、縮成 64x36）。
+# 實測（本機）：新讀回的待機圖 vs 參考圖 0.0；另一次（/tmp 舊檔）0.0；待機圖重新壓成 JPEG q30／q60 約 0.9／0.7；
+# 影片真實畫面（708 幀、每 35 幀取樣）最小 68.4、最大 103.4。門檻 10 離兩邊都有一個數量級的餘裕。重拍參考圖時要在沒有引擎、OBS Studio 沒開的情況下抓。
+OBS_PLACEHOLDER_MAD_MAX=10
+OBS_PLACEHOLDER=${OBS_PLACEHOLDER:-${${(%):-%x}:A:h}/fixtures/obs_placeholder_64x36.png}
 # is_green <jpg>：整張平均色是不是綠色（g>120 且比 b、r 都高 60 以上）；平均色（不是綠色時再加亮度標準差）印到 stderr。
 # 先縮成 64x36 再算，亮度標準差只在「不是綠色」時才算。
-# 結束碼：0 綠色；2 讀不到圖（空檔／壞檔）；3 讀得到、不是綠色、而且有紋理（標準差 > LIVE_STD_MIN，真實畫面）；
-#         4 讀得到、不是綠色、但近乎單色（待機圖／黑畫面／其他純色板）；1 保留給 Python 自己出錯（例外、cv2 缺少…），不代表任何畫面判斷。
-# 「是真實畫面」要用 is_live（只認結束碼 3），別用 `! is_green`（讀不到圖、單色待機圖也會被當成真實畫面）。
+# 結束碼：0 綠色；2 讀不到圖（空檔／壞檔）或讀不到 OBS 待機圖參考圖（$OBS_PLACEHOLDER，大聲失敗、不默默放行）；
+#         3 讀得到、不是綠色、不是 OBS 待機圖、而且有紋理（標準差 > LIVE_STD_MIN，真實畫面）；
+#         4 讀得到、不是綠色、但近乎單色（黑畫面／其他純色板）；
+#         5 跟 OBS 待機圖參考圖幾乎一樣（平均絕對差 < OBS_PLACEHOLDER_MAD_MAX；沒有引擎在輸出）；
+#         1 保留給 Python 自己出錯（例外、cv2 缺少…），不代表任何畫面判斷。
+# 「是真實畫面」要用 is_live（只認結束碼 3），別用 `! is_green`（讀不到圖、單色或 OBS 待機圖也會被當成真實畫面）。
 is_green() {
   $PY -c "
-import cv2,sys
+import cv2,sys,numpy as np
 f=cv2.imread(sys.argv[1])
 if f is None: print('讀不到圖', sys.argv[1], file=sys.stderr); sys.exit(2)
+ref=cv2.imread(sys.argv[3])
+if ref is None or ref.shape!=(36,64,3): print('讀不到 OBS 待機圖參考圖（要 64x36）', sys.argv[3], file=sys.stderr); sys.exit(2)
 s=cv2.resize(f,(64,36),interpolation=cv2.INTER_AREA)
 b,g,r=s.reshape(-1,3).mean(0)
 mean=[round(b),round(g),round(r)]
 if g>120 and g>b+60 and g>r+60: print('BGR mean',mean, file=sys.stderr); sys.exit(0)
+mad=float(np.abs(s.astype(np.float32)-ref.astype(np.float32)).mean())
+if mad<float(sys.argv[4]): print('BGR mean',mean,'跟 OBS 待機圖的平均絕對差',round(mad,1),'→ OBS 待機圖（沒有引擎在輸出）', file=sys.stderr); sys.exit(5)
 sd=float(cv2.cvtColor(s,cv2.COLOR_BGR2GRAY).std())  # 亮度的空間變化；純色板為 0
 print('BGR mean',mean,'luma std',round(sd,1), file=sys.stderr)
-if sd<=float(sys.argv[2]): print('近乎單色（待機圖／黑畫面？）', file=sys.stderr); sys.exit(4)
-sys.exit(3)" "$1" "$LIVE_STD_MIN"
+if sd<=float(sys.argv[2]): print('近乎單色（黑畫面／純色板？）', file=sys.stderr); sys.exit(4)
+sys.exit(3)" "$1" "$LIVE_STD_MIN" "$OBS_PLACEHOLDER" "$OBS_PLACEHOLDER_MAD_MAX"
 }
-# is_live <jpg>：讀得到圖、不是綠色背景板、而且有紋理（真實畫面）才回 0（只認 is_green 的結束碼 3）；平均色與標準差印到 stderr
+# is_live <jpg>：讀得到圖、不是綠色背景板、不是 OBS 待機圖、而且有紋理（真實畫面）才回 0（只認 is_green 的結束碼 3）；平均色與標準差印到 stderr
 is_live() { is_green "$1"; (( $? == 3 )); }
 
 # readback <green|live> <out.jpg> <次數> [讀圖指令…]：讀回畫面直到是（green）或不是（live）背景板綠色；每次間隔 0.5 秒（最後一次之後不睡）。
 # 讀圖指令預設 grab（最後一個參數會是 <out.jpg>），可換成 `grab_stable live` 這類。判斷的說明（平均色與標準差）放在 $READBACK_WHY。
 # 結束碼：0 符合；1 讀得到圖但不符合；2 最後一次連圖都沒讀到（讀圖指令失敗）。
-# is_green 讀不到圖時回 2：不能把「讀不到」當成 live（真實畫面）。
+# is_green 讀不到圖時回 2：不能把「讀不到」當成 live（真實畫面）；回 5 時 $READBACK_WHY 會寫「OBS 待機圖（沒有引擎在輸出）」。
 readback() {
-  local kind=$1 out=$2 tries=$3 i why rc=2
+  local kind=$1 out=$2 tries=$3 i why rc=2 irc
   local -a grabber=(grab)
   (( $# > 3 )) && grabber=("${@:4}")
   for ((i = 0; i < tries; i++)); do
     if "${grabber[@]}" "$out"; then
-      if [[ $kind == green ]]; then why=$(is_green "$out" 2>&1) && { READBACK_WHY=$why; return 0; }
-      else why=$(is_live "$out" 2>&1) && { READBACK_WHY=$why; return 0; }; fi
+      why=$(is_green "$out" 2>&1); irc=$?
+      if [[ $kind == green ]]; then (( irc == 0 )) && { READBACK_WHY=$why; return 0; }
+      else (( irc == 3 )) && { READBACK_WHY=$why; return 0; }; fi
       rc=1
     else
       why="讀不到虛擬鏡頭"; rc=2
