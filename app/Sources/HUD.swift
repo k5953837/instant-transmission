@@ -2,20 +2,21 @@ import AppKit
 
 // MARK: - 啟動提示（HUD）
 //
-// 設計：沿用系統音量／亮度提示的語彙（hudWindow 毛玻璃、圓角、置中），不另創風格。
-// 一眼要看到三件事：正在輸出（綠點＋標題）、用哪支鏡頭（第二行）、兩個熱鍵（最小的一行）。
-// 唯一醒目的是標題前的狀態點（顏色與選單第一行一致：綠＝輸出中、紅＝錯誤）；其他都是系統的次要文字色。
+// 設計：底是系統毛玻璃（hudWindow）＋一層薄底色（Palette.hudScrim，讓對比不取決於桌布），文字全用系統字型、靠左。
+// 唯一的漫畫重點是左邊那一格「漫畫分格」（MangaTileView：墨框、集中線、logo 字形），其餘不放任何裝飾。
+// 狀態不靠顏色，靠分格裡的字形：輸出中＝人像實心＋刺線、錯誤＝星芒驚嘆號。
 // 不搶焦點：不會成為 key／main、不吃滑鼠事件、不隨 App 失焦而隱藏（這個 App 永遠不是前景）。
 
 enum HUDLineStyle {
     case name        // 鏡頭名稱：單行、太長時中間省略
-    case secondary   // 錯誤的下一步（可換行）
-    case hint        // 熱鍵提示（最小）
-    case warning     // 需要使用者動作（尚未拍背景）
+    case secondary   // 錯誤的原因說明（可換行、平衡斷行）
+    case key         // 「熱鍵 動作」：第一個空白前是熱鍵（畫成鍵帽），後面是動作
+    case hint        // 次要說明（最小）
+    case warning     // 需要使用者動作（尚未拍背景）：粗體
 }
 
 struct HUDContent {
-    var dot: NSColor
+    var glyph: MenubarGlyph
     var title: String
     var lines: [(text: String, style: HUDLineStyle)]
     /// 顯示多久之後開始淡出（秒）。
@@ -35,7 +36,6 @@ final class HUDController {
     private var panel: HUDPanel?
     private var timer: Timer?
     private static let fadeDuration: TimeInterval = 0.4
-    private static let contentWidth: CGFloat = 340
 
     var isVisible: Bool { panel?.isVisible ?? false }
 
@@ -105,64 +105,147 @@ final class HUDController {
         fx.blendingMode = .behindWindow
         fx.state = .active   // 預設會跟著「App 是否在前景」變灰；這個 App 永遠不在前景
         fx.wantsLayer = true
-        fx.layer?.cornerRadius = 20
+        fx.layer?.cornerRadius = 22
         fx.layer?.cornerCurve = .continuous
         fx.layer?.masksToBounds = true
 
-        // 標題列：狀態點＋標題
-        let dot = NSImageView()
-        let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
-            .applying(NSImage.SymbolConfiguration(paletteColors: [c.dot]))
-        dot.image = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
-        let title = Self.label(c.title, font: .systemFont(ofSize: 18, weight: .semibold), color: .labelColor)
-        let titleRow = NSStackView(views: [dot, title])
-        titleRow.orientation = .horizontal
-        titleRow.alignment = .centerY
-        titleRow.spacing = 8
-
-        var rows: [NSView] = [titleRow]
-        for line in c.lines {
-            switch line.style {
-            case .name:
-                let l = Self.label(line.text, font: .systemFont(ofSize: 14), color: .secondaryLabelColor)
-                l.maximumNumberOfLines = 1
-                l.lineBreakMode = .byTruncatingMiddle
-                rows.append(l)
-            case .secondary:
-                rows.append(Self.label(line.text, font: .systemFont(ofSize: 14), color: .labelColor))  // 錯誤下一步：主要色，深色模式才看得清楚
-            case .hint:
-                rows.append(Self.label(line.text, font: .systemFont(ofSize: 12), color: .secondaryLabelColor))
-            case .warning:
-                rows.append(Self.label(line.text, font: .systemFont(ofSize: 12, weight: .semibold), color: .systemOrange))
-            }
-        }
-        let stack = NSStackView(views: rows)
-        stack.orientation = .vertical
-        stack.alignment = .centerX
-        stack.spacing = 6
-        // 熱鍵提示跟上面的內容拉開一點距離
-        if let hintIndex = c.lines.firstIndex(where: { $0.style == .hint }) {
-            stack.setCustomSpacing(12, after: rows[hintIndex])   // rows 比 lines 多一個標題列，所以 hintIndex 的前一列 = rows[hintIndex]
-        }
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        fx.addSubview(stack)
+        let body = Self.makeBody(c)
+        body.translatesAutoresizingMaskIntoConstraints = false
+        fx.addSubview(body)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: fx.leadingAnchor, constant: 28),
-            stack.trailingAnchor.constraint(equalTo: fx.trailingAnchor, constant: -28),
-            stack.topAnchor.constraint(equalTo: fx.topAnchor, constant: 22),
-            stack.bottomAnchor.constraint(equalTo: fx.bottomAnchor, constant: -22),
-            stack.widthAnchor.constraint(equalToConstant: Self.contentWidth),
+            body.leadingAnchor.constraint(equalTo: fx.leadingAnchor),
+            body.trailingAnchor.constraint(equalTo: fx.trailingAnchor),
+            body.topAnchor.constraint(equalTo: fx.topAnchor),
+            body.bottomAnchor.constraint(equalTo: fx.bottomAnchor),
         ])
         fx.layoutSubtreeIfNeeded()
-        let size = fx.fittingSize
-        p.setContentSize(size)
+        p.setContentSize(fx.fittingSize)
         p.contentView = fx
         return p
     }
 
-    private static func label(_ text: String, font: NSFont, color: NSColor) -> NSTextField {
-        NSTextField.wrappingLabel(text, font: font, color: color, width: contentWidth, alignment: .center, maxLines: 3)
+    // MARK: 內容（不含毛玻璃；離屏渲染測試也用這個）
+
+    static let textWidth: CGFloat = 290
+
+    /// 薄底色＋「分格｜文字」橫排。傳回的 view 已經排好版，`fittingSize` 就是 HUD 大小。
+    static func makeBody(_ c: HUDContent) -> NSView {
+        let body = HUDBodyView()
+
+        let title = label(c.title, font: .systemFont(ofSize: 17, weight: .semibold), color: Palette.hudText)
+        var rows: [NSView] = [title]
+        var firstKey: Int?
+        for line in c.lines {
+            switch line.style {
+            case .name:
+                let l = label(line.text, font: .systemFont(ofSize: 13), color: Palette.hudSubtext, maxLines: 1)
+                l.lineBreakMode = .byTruncatingMiddle
+                rows.append(l)
+            case .secondary:
+                rows.append(label(line.text, font: .systemFont(ofSize: 13), color: Palette.hudText))
+            case .key:
+                if firstKey == nil { firstKey = rows.count }
+                rows.append(keyRow(line.text))
+            case .hint:
+                rows.append(label(line.text, font: .systemFont(ofSize: 12), color: Palette.hudSubtext, maxLines: 2))
+            case .warning:
+                rows.append(label(line.text, font: .systemFont(ofSize: 13, weight: .semibold), color: Palette.hudText, maxLines: 2))
+            }
+        }
+        let text = FlatStackView(views: rows)
+        text.orientation = .vertical
+        text.alignment = .leading
+        text.spacing = 5
+        text.setCustomSpacing(8, after: title)
+        if let k = firstKey, k > 1 { text.setCustomSpacing(11, after: rows[k - 1]) }   // 熱鍵跟上面的內容拉開一點
+
+        let tile = MangaTileView(glyph: c.glyph)
+        let root = FlatStackView(views: [tile, text])
+        root.orientation = .horizontal
+        root.alignment = .centerY
+        root.spacing = 20
+        root.translatesAutoresizingMaskIntoConstraints = false
+        body.addSubview(root)
+        NSLayoutConstraint.activate([
+            root.leadingAnchor.constraint(equalTo: body.leadingAnchor, constant: 24),
+            root.trailingAnchor.constraint(equalTo: body.trailingAnchor, constant: -28),
+            root.topAnchor.constraint(equalTo: body.topAnchor, constant: 22),
+            root.bottomAnchor.constraint(equalTo: body.bottomAnchor, constant: -22),
+        ])
+        body.layoutSubtreeIfNeeded()
+        body.setFrameSize(body.fittingSize)
+        body.layoutSubtreeIfNeeded()
+        return body
     }
+
+    /// 「⌃⌥⌘T 消失／出現」→ 鍵帽＋動作。沒有空白就整段當動作文字。
+    private static func keyRow(_ text: String) -> NSView {
+        let parts = text.split(separator: " ", maxSplits: 1).map(String.init)
+        guard parts.count == 2 else { return label(text, font: .systemFont(ofSize: 12), color: Palette.hudSubtext) }
+        let cap = KeycapView(text: parts[0])
+        let action = label(parts[1], font: .systemFont(ofSize: 12), color: Palette.hudSubtext, maxLines: 1, width: textWidth - 90)
+        let row = FlatStackView(views: [cap, action])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        return row
+    }
+
+    /// 固定寬度的文字：多行時用平衡斷行（寬度縮到剛好不增加行數），不會剩孤字。
+    private static func label(_ text: String, font: NSFont, color: NSColor, maxLines: Int = 0, width: CGFloat = textWidth) -> NSTextField {
+        let w = maxLines == 1 ? width : balancedWidth(for: text, font: font, maxWidth: width)
+        let l = NSTextField.wrappingLabel(text, font: font, color: color, width: w, alignment: .left, maxLines: maxLines)
+        l.translatesAutoresizingMaskIntoConstraints = false
+        l.widthAnchor.constraint(equalToConstant: w).isActive = true
+        return l
+    }
+}
+
+/// HUD 內容底：只畫那層薄底色（顏色隨淺／深色外觀變）。
+final class HUDBodyView: NSView {
+    override var allowsVibrancy: Bool { false }
+    override var wantsUpdateLayer: Bool { true }
+    override init(frame: NSRect) { super.init(frame: frame); wantsLayer = true }
+    required init?(coder: NSCoder) { fatalError() }
+    override func updateLayer() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = Palette.hudScrim.cgColor
+        }
+    }
+    override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
+}
+
+/// 熱鍵的鍵帽：圓角小框＋等寬數字字型。
+final class KeycapView: NSView {
+    private let label: NSTextField
+    init(text: String) {
+        label = FlatLabel(labelWithString: text)
+        super.init(frame: .zero)
+        label.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
+        label.textColor = Palette.hudText
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 7),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -7),
+            label.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
+        ])
+        wantsLayer = true
+        setAccessibilityElement(false)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override var allowsVibrancy: Bool { false }
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = Palette.keycapFill.cgColor
+            layer?.borderColor = Palette.keycapStroke.cgColor
+        }
+        layer?.borderWidth = 1
+        layer?.cornerRadius = 5
+    }
+    override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
 }
 
 extension NSTextField {
@@ -170,7 +253,7 @@ extension NSTextField {
     /// 選單裡滑過會變 I 字游標、點了會反白，所以一律關掉。
     static func wrappingLabel(_ text: String, font: NSFont, color: NSColor, width: CGFloat,
                               alignment: NSTextAlignment = .natural, maxLines: Int = 0) -> NSTextField {
-        let l = NSTextField(wrappingLabelWithString: text)
+        let l = FlatLabel(wrappingLabelWithString: text)
         l.font = font
         l.textColor = color
         l.alignment = alignment

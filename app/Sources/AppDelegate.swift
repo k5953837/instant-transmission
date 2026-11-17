@@ -47,9 +47,33 @@ enum Labels {
     static let crashShort = "意外停止"
     static var crashDetail: String {
         let logPath = (engineLogURL.path as NSString).abbreviatingWithTildeInPath
-        return "按「\(restart)」再試一次。若再發生，請把記錄檔（\(logPath)）提供給開發者"
+        // 每句一行、路徑獨立一行（\n）：不然會在字詞或路徑中間斷行（「若再發／生」「Logs/瞬／間移動」）。記錄檔裡的換行由 TestHooks.log 轉成空白。
+        return "按「\(restart)」再試一次。\n若再發生，請把記錄檔提供給開發者：\n\(logPath)"
     }
     static let popupHint = "看不到圖示？按 ⌃⌥⌘M 在游標處叫出選單"
+    static let onboarding = "使用教學…"
+    /// 熱鍵提示：HUD 與選單共用，動作名稱與選單項目一致（消失／出現、叫出選單）。
+    static let keyToggle = "⌃⌥⌘T 消失／出現"
+    static let keyMenu = "⌃⌥⌘M 叫出選單"
+}
+
+// MARK: - HUD 內容（文案集中在這裡；離屏渲染測試也直接用，不重抄一份）
+
+extension HUDContent {
+    static func launched(camera: String?, needBg: Bool) -> HUDContent {
+        var lines: [(text: String, style: HUDLineStyle)] = [(camera ?? "鏡頭", .name)]
+        if needBg { lines.append(("尚未拍背景：⌃⌥⌘M →「\(Labels.rebg)」", .warning)) }
+        lines.append((Labels.keyToggle, .key))
+        lines.append((Labels.keyMenu, .key))
+        return HUDContent(glyph: .live, title: "瞬間移動：輸出中", lines: lines, hold: needBg ? 3.2 : 2.2)
+    }
+
+    static func failed(short: String?, detail: String?) -> HUDContent {
+        var lines: [(text: String, style: HUDLineStyle)] = []
+        if let d = detail { lines.append((d, .secondary)) }
+        lines.append(("\(Labels.keyMenu) → \(Labels.restart)", .key))
+        return HUDContent(glyph: .error, title: "瞬間移動：\(short ?? "發生錯誤")", lines: lines, hold: 4)
+    }
 }
 
 // MARK: - 選單自訂 view 的共用尺寸
@@ -98,12 +122,17 @@ final class StatusLineView: NSView {
 final class NoteLineView: NSView {
     private let icon = NSImageView()
     private let label: NSTextField
+    private let font: NSFont
     private var shownText = ""
     private static let textWidth: CGFloat = 300
     private static let vPad: CGFloat = 5
 
-    init(color: NSColor, symbol: String?) {
-        label = NSTextField.wrappingLabel("", font: NSFont.systemFont(ofSize: 13), color: color, width: Self.textWidth)
+    /// 不吃選單的毛玻璃（vibrancy）：文字用不透明的 Palette 顏色，對比不取決於桌布。
+    override var allowsVibrancy: Bool { false }
+
+    init(color: NSColor, symbol: String?, fontSize: CGFloat = 13) {
+        font = NSFont.systemFont(ofSize: fontSize)
+        label = NSTextField.wrappingLabel("", font: font, color: color, width: Self.textWidth)
         super.init(frame: NSRect(x: 0, y: 0, width: MenuLine.minWidth, height: 28))
         addSubview(label)
         if let symbol {
@@ -120,8 +149,11 @@ final class NoteLineView: NSView {
         label.stringValue = text
         let hasIcon = icon.image != nil
         let textX = hasIcon ? MenuLine.textX : MenuLine.iconX
-        let size = label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: Self.textWidth, height: .greatestFiniteMagnitude))
-            ?? NSSize(width: Self.textWidth, height: 17)
+        // 平衡斷行：兩行時縮到剛好兩行、各行差不多長，不剩孤字
+        let w = balancedWidth(for: text, font: font, maxWidth: Self.textWidth)
+        label.preferredMaxLayoutWidth = w
+        let size = label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: w, height: .greatestFiniteMagnitude))
+            ?? NSSize(width: w, height: 17)
         let h = ceil(size.height)
         frame.size = NSSize(width: textX + Self.textWidth + MenuLine.trailingPad, height: h + Self.vPad * 2)
         // view 不翻轉：原點在左下。文字區頂端對齊；圖示對齊第一行
@@ -214,7 +246,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let statusLine = NSMenuItem()
     private let statusView = StatusLineView()
     private let hintLine = NSMenuItem()
-    private let detailView = NoteLineView(color: .labelColor, symbol: "info.circle")  // 錯誤的下一步（不能點，所以用 view 畫，不用停用項目）
+    private let detailView = NoteLineView(color: Palette.noteText, symbol: "info.circle")  // 錯誤的下一步（不能點，所以用 view 畫，不用停用項目）
     private let startStopItem = NSMenuItem()
     private let toggleItem = NSMenuItem()
     private let rebgItem = NSMenuItem()
@@ -224,9 +256,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let fxMenu = NSMenu()
     private let previewItem = NSMenuItem()
     private let loginItem = NSMenuItem()
+    private let onboardingItem = NSMenuItem()
     private let quitItem = NSMenuItem()
     private let popupHintLine = NSMenuItem()
-    private let popupHintView = NoteLineView(color: NSColor.labelColor.withAlphaComponent(0.75), symbol: nil)
+    private let popupHintView = NoteLineView(color: Palette.footerText, symbol: nil, fontSize: 12)
     /// 主選單正在顯示（從狀態列圖示或 ⌃⌥⌘M 打開的都算）。
     private var menuOpen = false
     private let hud = HUDController()
@@ -526,23 +559,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: 啟動提示（HUD）
 
-    private static let hotkeyHint = "⌃⌥⌘T 消失／出現 · ⌃⌥⌘M 叫出選單"
-
     /// 依目前階段組 HUD 內容：執行中＝輸出中＋鏡頭＋熱鍵；錯誤＝簡短原因＋下一步。其他階段不顯示。
     private func hudContent() -> HUDContent? {
         switch phase {
-        case .running:
-            var lines: [(text: String, style: HUDLineStyle)] = [(cameraName ?? "鏡頭", .name)]
-            if needBg { lines.append(("尚未拍背景：⌃⌥⌘M → \(Labels.rebg)", .warning)) }
-            lines.append((Self.hotkeyHint, .hint))
-            return HUDContent(dot: .systemGreen, title: "瞬間移動：輸出中", lines: lines, hold: needBg ? 3.2 : 2.2)
-        case .error:
-            var lines: [(text: String, style: HUDLineStyle)] = []
-            if let d = errorDetail { lines.append((d, .secondary)) }
-            lines.append(("⌃⌥⌘M 叫出選單 → \(Labels.restart)", .hint))
-            return HUDContent(dot: .systemRed, title: "瞬間移動：\(errorShort ?? "發生錯誤")", lines: lines, hold: 4)
-        default:
-            return nil
+        case .running: return .launched(camera: cameraName, needBg: needBg)
+        case .error: return .failed(short: errorShort, detail: errorDetail)
+        default: return nil
         }
     }
 
@@ -716,12 +738,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let item = NSMenuItem()
             item.representedObject = arg == "auto" ? "" : arg
             pickCamera(item)
+        case "onboarding": onboardingAction()
         case "popup": popUpMenuAtCursor()
         case "cancelmenu": menu.cancelTracking()
         case "quit": quitAction()
         case "reopen": _ = applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)   // 模擬雙擊／Spotlight 再開一次
         default: NSLog("test: 不認得的控制指令 %@", line)
         }
+    }
+
+    /// 「使用教學…」：佔位。下一個任務會在這裡開第一次使用引導視窗；現在只留記錄給測試。
+    @objc private func onboardingAction() {
+        TestHooks.log("EVENT onboarding_requested")
     }
 
     @objc private func quitAction() { NSApp.terminate(nil) }
@@ -759,6 +787,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         previewItem.target = self; previewItem.action = #selector(togglePreview)
         loginItem.title = "登入時啟動"
         loginItem.target = self; loginItem.action = #selector(toggleLogin)
+        onboardingItem.title = Labels.onboarding
+        onboardingItem.target = self; onboardingItem.action = #selector(onboardingAction)
         quitItem.title = "結束"
         quitItem.keyEquivalent = "q"
         quitItem.target = self; quitItem.action = #selector(quitAction)
@@ -767,7 +797,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         popupHintLine.view = popupHintView
 
         for it in [statusLine, hintLine, .separator(), startStopItem, toggleItem, rebgItem, .separator(),
-                   cameraItem, fxItem, previewItem, .separator(), loginItem, .separator(), quitItem,
+                   cameraItem, fxItem, previewItem, .separator(), loginItem, onboardingItem, .separator(), quitItem,
                    .separator(), popupHintLine] {
             menu.addItem(it)
         }
@@ -843,12 +873,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return img
     }
 
-    private static let warningIcon = NSImage(systemSymbolName: "exclamationmark.circle.fill", accessibilityDescription: nil)
-    /// 可點的橘色警告行：維持一般選單項目（啟用中的項目 AppKit 會照 attributedTitle 的顏色畫）。
+    private static let warningIcon: NSImage? = {
+        let img = NSImage(systemSymbolName: "exclamationmark.circle.fill", accessibilityDescription: nil)
+        img?.isTemplate = true   // 跟著選單文字色走，不另外上色
+        return img
+    }()
+    /// 可點的提示行（尚未拍背景）：維持一般選單項目，只用粗體區分，**不指定文字顏色**：
+    /// 讓 AppKit 用選單原生的文字色（淺色幾乎黑、深色幾乎白，滑過去反白也正確）。以前用 systemOrange，淺色底只有約 2:1。
     private static func warningTitle(_ text: String) -> NSAttributedString {
         NSAttributedString(string: text, attributes: [
             .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-            .foregroundColor: NSColor.systemOrange,
         ])
     }
 
@@ -944,26 +978,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateStatusIcon()
     }
 
+    /// 選單列圖示：4 個 template 字形（assets/logo/menubar/*.pdf，建置時複製進 Resources），形狀區分狀態、不靠顏色。
+    /// 待命／啟動中／停止中／結束中＝standby；輸出中＝live；消失中／已消失＝gone；錯誤＝error。倒數的數字接在圖示右邊。
     private func updateStatusIcon() {
         // statusItem 在 buildMenu 之前是 nil：第二個實例在 applicationDidFinishLaunching 一開頭就 terminate，
         // 會經 applicationShouldTerminate → transition → refresh 走到這裡，不能強制解包。
         guard let button = statusItem?.button else { return }
-        let symbol: String
+        let glyph: MenubarGlyph
         var title = ""
         switch phase {
-        case .standby, .starting, .stopping, .quitting:
-            symbol = "hand.point.up.left"
-        case .error:
-            symbol = "exclamationmark.triangle"
+        case .standby, .starting, .stopping, .quitting: glyph = .standby
+        case .error: glyph = .error
         case .running:
-            symbol = isGone ? "person.crop.circle.dashed" : "hand.point.up.left.fill"
+            glyph = isGone ? .gone : .live
             if let n = countdown { title = " \(n)" }
         }
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "瞬間移動")
-        image?.isTemplate = true
+        let image = glyph.image ?? Self.fallbackSymbol(glyph)   // 找不到 PDF（例如沒打包資源）時退回 SF Symbol
+        image?.accessibilityDescription = "瞬間移動"
         button.image = image
         button.title = title
         button.font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .medium)
         button.toolTip = statusDescription().text
+    }
+
+    private static func fallbackSymbol(_ g: MenubarGlyph) -> NSImage? {
+        let name: String
+        switch g {
+        case .standby: name = "person"
+        case .live: name = "person.fill"
+        case .gone: name = "person.crop.circle.dashed"
+        case .error: name = "exclamationmark.triangle"
+        }
+        let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)
+        img?.isTemplate = true
+        return img
     }
 }

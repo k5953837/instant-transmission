@@ -291,6 +291,8 @@ case_k() { # 啟動提示（HUD）與 ⌃⌥⌘M 選單：ready 後出現 HUD、
     hud=$(grep '^EVENT hud ' "$STATUS" | head -1)
     [[ "$hud" == *瞬間移動：輸出中* && "$hud" == *"⌃⌥⌘T"* && "$hud" == *"⌃⌥⌘M"* ]] && ok=1
     check "k1 ready 後顯示 HUD（輸出中＋兩個熱鍵）" "$hud" [ "$ok" = 1 ]
+    ctl onboarding   # 選單「使用教學…」的佔位動作：目前只寫 EVENT onboarding_requested（引導視窗之後接線）
+    check "k1b 「使用教學…」→ EVENT onboarding_requested" "$(tail -3 "$STATUS")" waitlog '^EVENT onboarding_requested' "$STATUS" 20
     ctl popup
     check "k2 FIFO popup → EVENT popup" "$(tail -3 "$STATUS")" waitlog '^EVENT popup' "$STATUS" 20
     ctl popup                                   # 選單開著時再按一次＝收起來，不會開第二個

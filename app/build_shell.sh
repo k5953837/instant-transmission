@@ -29,6 +29,10 @@ if [[ "$icon_stale" == 1 ]]; then
   /usr/bin/swift "$LOGO_DIR/render.swift" icns "$ICON" "$LOGO_DIR"
 fi
 cp "$ICON" "$BUNDLE/Contents/Resources/AppIcon.icns"
+# 選單列 template 字形（待機／輸出中／消失／錯誤）：AppDelegate.updateStatusIcon 與 HUD 的漫畫分格都從 Resources 讀
+for g in standby live gone error; do
+  cp "$LOGO_DIR/menubar/$g.pdf" "$BUNDLE/Contents/Resources/$g.pdf"
+done
 cp "$APP_DIR/Info.plist" "$BUNDLE/Contents/Info.plist"
 plutil -lint "$BUNDLE/Contents/Info.plist" >/dev/null
 
