@@ -7,13 +7,17 @@
 
 ## Mac app（推薦）：「瞬間移動.app」
 1. 安裝／更新：`scripts/build_app.sh`（建置引擎＋外殼、簽章、裝到 `/Applications/瞬間移動.app`；只改外殼時加 `--skip-engine`）
-2. 開會前從 Spotlight／Launchpad 打開「瞬間移動」→ 畫面中央提示「輸出中＋鏡頭名」（第一次會問相機權限，按允許）
+2. 第一次打開會跳出 3 步教學：允許相機 → 倒數 5 秒離開畫面拍背景 → 對著預覽做手勢、當場看到自己消失（可按「跳過教學」）
+   之後開會前從 Spotlight／Launchpad 打開「瞬間移動」→ 畫面中央提示「輸出中＋鏡頭名」
 3. 進 Google Meet，鏡頭選「OBS Virtual Camera」→ 兩指放眉心消失、再一次回來
 - `⌃⌥⌘T` 消失／出現；`⌃⌥⌘M` 在游標處叫出選單（選單列太擠、圖示被擠掉時用）
-- 選單：開始／停止、消失／出現、重拍背景（倒數 5 秒）、鏡頭、特效、顯示預覽、登入時啟動（登入只待命、不開鏡頭）、結束
+- 選單：開始／停止、消失／出現、重拍背景（倒數 5 秒）、鏡頭、特效、顯示預覽（原生視窗，下方顯示狀態與集氣）、登入時啟動（登入只待命、不開鏡頭）、結束
+- 選單列圖示 4 態：待命（空心人像）、輸出中（實心＋刺線）、已消失（白縫＋速度線）、錯誤（星芒）
+- Logo 與圖示來源：`assets/logo/`（說明見該目錄 README；`assets/logo/export.sh` 重新產生）
 - 背景圖：`~/Library/Application Support/瞬間移動/background.png`；記錄檔：`~/Library/Logs/瞬間移動/engine.log`
 - 架構：Swift 選單列外殼（`app/`）用 stdin／stdout 控制 PyInstaller 打包的引擎（`packaging/`），協定見 `docs/PROTOCOL.md`
-- 測試（會操作畫面、虛擬鏡頭，**別在使用電腦時跑**）：`tests/e2e_app.sh <reel>`、`tests/e2e_menu.sh <reel>`、`app/tests/lifecycle_test.sh`、`tests/test_control.sh <reel>`
+- 測試（會操作畫面、虛擬鏡頭，**別在使用電腦時跑**）：`tests/e2e_app.sh <reel>`、`tests/e2e_menu.sh <reel>`、`tests/e2e_onboarding.sh <reel>`、`app/tests/lifecycle_test.sh`、`tests/test_control.sh <reel>`
+- 介面截圖（只截 app 自己的視窗）：`tests/shots_ui.sh <reel> <輸出目錄> both`；不碰畫面的預覽通道檢查：`app/tests/preview_reader_check.sh <reel>`
 
 ## 終端機版：每次開會
 1. **先**跑 `./run.sh --new-bg` → 倒數 5 秒內離開畫面，拍空房間背景（之後 `./run.sh` 會沿用）
