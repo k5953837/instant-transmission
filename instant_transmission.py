@@ -607,7 +607,7 @@ class PreviewFeed:
             st = os.stat(self.path)
             if (st.st_dev, st.st_ino) == self.ino:
                 os.unlink(self.path)
-        except FileNotFoundError:
+        except OSError:  # 不只 FileNotFoundError：權限等錯誤若往外丟，run_engine 收尾會跳過 out.close()，虛擬鏡頭子程序殘留
             pass
         self.ino = None
 
