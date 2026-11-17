@@ -619,7 +619,7 @@ class Control:
     這樣 print 與 C 函式庫的雜訊都不會混進事件流。
     """
 
-    def __init__(self):
+    def __init__(self, initial=()):
         try:
             sys.stderr.reconfigure(encoding="utf-8")
         except (AttributeError, ValueError):
@@ -631,6 +631,10 @@ class Control:
         self._closed = False  # 已送 bye：之後（例如讀取緒回 bad_command）一律不再送，bye 必須是最後一行
         self.quit = threading.Event()
         self.cmds: queue.Queue = queue.Queue()
+        # 啟動參數轉成的指令（例如 --preview）排在最前面、讀取緒開始之前：外殼在 ready 前送的指令（例如使用者把預覽關掉）
+        # 排在它後面，代表較新的意圖，最後生效的才會是外殼的設定
+        for c in initial:
+            self.cmds.put(c)
         threading.Thread(target=self._read_stdin, daemon=True).start()
 
     def emit(self, event: str, **fields):
@@ -779,8 +783,6 @@ def run_engine(args, ctl: Control | None, remote_toggle) -> None:
             ctl.emit("ready", camera=cap.name, pid=os.getpid(), has_bg=bg is not None, fx=args.fx)
             if bg is None:
                 ctl.emit("need_bg")
-            if args.preview and not args.no_preview:
-                ctl.cmds.put(("preview", True))  # --preview：一開始就開預覽（第一圈迴圈處理，送出含 path 的 preview 事件）
         print("🫵  兩指併攏放眉心 → 瞬間移動。再做一次 → 回來。按 v 手動切換、b 重拍背景、q 離開。")
         last_alive = time.time()
         usr1_kq = None if ctl else _watch_usr1()  # 控制模式不監聽 SIGUSR1（外殼走 stdin；main() 已設成忽略）
@@ -1027,7 +1029,8 @@ def main() -> int:
     remote_toggle = [False]
     signal.signal(signal.SIGUSR1, signal.SIG_IGN)  # 預設動作是終止行程：CLI 由 _watch_usr1 用 kqueue 接，控制模式（stdin）直接忽略
 
-    ctl = Control() if args.control else None
+    # --preview：一開始就開預覽（第一圈迴圈處理，ready 之後送出含 path 的 preview 事件）
+    ctl = Control(initial=[("preview", True)] if args.preview and not args.no_preview else []) if args.control else None
     if ctl is None:
         try:
             run_engine(args, None, remote_toggle)
