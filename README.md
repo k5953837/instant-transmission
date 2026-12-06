@@ -40,7 +40,7 @@
 - `--fx goku`：金色光暈 → 殘影色散 → 光柱＋衝擊波＋火花（`fx.py`，`--glow gold|blue`）
 - `--fx classic`：第一版（速度線＋光柱）
 - 特效位置在動畫開始時鎖定在人物身上，不會跟著遮罩跑掉
-- 預覽：`previews/manga_fx.mp4`、`previews/goku_fx_gold.mp4`
+- 預覽特效：錄一段自己做手勢的影片，跑 `./run.sh --video-file 影片 --no-virtual`（影片當鏡頭、不佔虛擬鏡頭）
 - `--hold 1.0`：手勢要撐更久才觸發（預設 0.8 秒；誤觸就調高）
 - `--radius 1.2`：指尖離眉心可以更遠
 - `--stats`：每 3 秒印輸出 FPS（正常約 30）
