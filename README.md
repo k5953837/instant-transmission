@@ -104,17 +104,10 @@ Preview-window keys: `v` toggle · `b` retake background · `d` debug overlay ·
 
 ## How it works
 
-```mermaid
-flowchart LR
-    cam["Camera<br/>(built-in / iPhone)"] --> engine
-    subgraph engine["Python engine (PyInstaller)"]
-        lm["MediaPipe<br/>hand + face landmarks"] --> gest["Gesture detector<br/>fingertips at brow, held"]
-        seg["MediaPipe<br/>selfie segmentation"] --> fx["Effect + composite<br/>person ↔ saved background"]
-        gest --> fx
-    end
-    fx --> vcam["OBS Virtual Camera"] --> call["Google Meet / Zoom / …"]
-    shell["Swift menu-bar shell<br/>menu · hotkeys · HUD · onboarding · preview"] <-->|"commands + events over stdin/stdout<br/>preview frames over mmap"| engine
-```
+<p align="center">
+  <img src="docs/images/architecture-light.png#gh-light-mode-only" alt="Architecture: camera → Python engine (MediaPipe landmarks, gesture detector, segmentation, effect) → OBS Virtual Camera → video call; Swift menu-bar shell talks to the engine over stdin/stdout and reads preview frames over mmap">
+  <img src="docs/images/architecture-dark.png#gh-dark-mode-only" alt="Architecture: camera → Python engine (MediaPipe landmarks, gesture detector, segmentation, effect) → OBS Virtual Camera → video call; Swift menu-bar shell talks to the engine over stdin/stdout and reads preview frames over mmap">
+</p>
 
 - **`app/`** — the Swift shell: menu, hotkeys, HUD, onboarding and preview window. It owns the camera permission and supervises the engine process.
 - **`instant_transmission.py`, `fx_manga.py`, `fx.py`** — the engine: capture, gesture detection, segmentation, effects and virtual-camera output.
