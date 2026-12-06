@@ -1,0 +1,38 @@
+name: Bug report
+description: Something doesn't work as expected
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what you saw instead.
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and Mac model
+      placeholder: macOS 26.1, MacBook Pro M3
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Which mode?
+      options:
+        - Menu-bar app
+        - Command line (run.sh)
+    validations:
+      required: true
+  - type: input
+    id: camera
+    attributes:
+      label: Camera and video-call app
+      placeholder: Built-in camera, Google Meet in Chrome
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: For the app, attach the end of ~/Library/Logs/瞬間移動/engine.log. For the command line, paste the terminal output.
+      render: text

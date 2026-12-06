@@ -1,62 +1,154 @@
-<p align="center"><img src="assets/logo/mark-512.png" alt="瞬間移動 logo" width="160"></p>
+<p align="center">
+  <img src="assets/logo/mark-512.png" alt="Instant Transmission Cam logo" width="168">
+</p>
 
-# 瞬間移動虛擬鏡頭（Instant Transmission Cam）
+<h1 align="center">Instant Transmission Cam</h1>
 
-食指＋中指併攏放在眉心，停 0.8 秒 → 你在 Google Meet 裡「咻」地消失，只剩空房間。
-再做一次 → 瞬間移動回來。靈感來自 [Nicovic17/vanish_webcam](https://github.com/Nicovic17/vanish_webcam) 的 Goku 模式。
+<p align="center">
+  <b>Two fingers to your forehead — and you vanish from the video call.</b><br>
+  A macOS menu-bar app that turns a hand gesture into a manga-style disappearing act on Google Meet, Zoom, or anything that reads a camera.
+</p>
 
-## Mac app（推薦）：「瞬間移動.app」
-1. 安裝／更新：`scripts/build_app.sh`（建置引擎＋外殼、簽章、裝到 `/Applications/瞬間移動.app`；只改外殼時加 `--skip-engine`）
-2. 第一次打開會跳出 3 步教學：允許相機 → 倒數 5 秒離開畫面拍背景 → 對著預覽做手勢、當場看到自己消失（可按「跳過教學」）
-   之後開會前從 Spotlight／Launchpad 打開「瞬間移動」→ 畫面中央提示「輸出中＋鏡頭名」
-3. 進 Google Meet，鏡頭選「OBS Virtual Camera」→ 兩指放眉心消失、再一次回來
-- `⌃⌥⌘T` 消失／出現；`⌃⌥⌘M` 在游標處叫出選單（選單列太擠、圖示被擠掉時用）
-- 選單：開始／停止、消失／出現、重拍背景（倒數 5 秒）、鏡頭、特效、顯示預覽（原生視窗，下方顯示狀態與集氣）、登入時啟動（登入只待命、不開鏡頭）、結束
-- 選單列圖示 4 態：待命（空心人像）、輸出中（實心＋刺線）、已消失（白縫＋速度線）、錯誤（星芒）
-- Logo 與圖示來源：`assets/logo/`（說明見該目錄 README；`assets/logo/export.sh` 重新產生）
-- 背景圖：`~/Library/Application Support/瞬間移動/background.png`；記錄檔：`~/Library/Logs/瞬間移動/engine.log`
-- 架構：Swift 選單列外殼（`app/`）用 stdin／stdout 控制 PyInstaller 打包的引擎（`packaging/`），協定見 `docs/PROTOCOL.md`
-- 測試（會操作畫面、虛擬鏡頭，**別在使用電腦時跑**）：`tests/e2e_app.sh <reel>`、`tests/e2e_menu.sh <reel>`、`tests/e2e_onboarding.sh <reel>`、`app/tests/lifecycle_test.sh`、`tests/test_control.sh <reel>`
-- 介面截圖（只截 app 自己的視窗）：`tests/shots_ui.sh <reel> <輸出目錄> both`；不碰畫面的預覽通道檢查：`app/tests/preview_reader_check.sh <reel>`
+<p align="center">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-black"></a>
+  <img alt="macOS 26+" src="https://img.shields.io/badge/macOS-26%2B-black?logo=apple">
+  <img alt="Swift" src="https://img.shields.io/badge/Swift-menu--bar%20shell-black?logo=swift">
+  <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-black?logo=python&logoColor=white">
+  <img alt="MediaPipe" src="https://img.shields.io/badge/MediaPipe-hands%20%2B%20face%20%2B%20segmentation-black">
+  <a href="CONTRIBUTING.md"><img alt="PRs welcome" src="https://img.shields.io/badge/PRs-welcome-black"></a>
+</p>
 
-## 終端機版：每次開會
-1. **先**跑 `./run.sh --new-bg` → 倒數 5 秒內離開畫面，拍空房間背景（之後 `./run.sh` 會沿用）
-2. **再**進 Google Meet → 鏡頭選「OBS Virtual Camera」（2026-11-16 實測 Chrome 預設就選它），關掉 Meet 的背景／取景特效
-   - 順序很重要：先進 Meet 才開程式，Meet 可能只顯示頭像；這時退出重進會議
-3. 兩指放眉心 → 消失；再一次 → 回來
+<p align="center"><b>English</b> · <a href="README.zh-TW.md">繁體中文</a></p>
 
-## 按鍵與觸發
-- 預覽視窗：`v` 手動切換（保險）· `b` 重拍背景 · `d` 偵錯資訊 · `q` 離開
-- 外部觸發：`kill -USR1 <pid>`（pid 啟動時會印出），可綁到快捷鍵
+---
 
-## 鏡頭
-- 依「名稱」開鏡頭，不用 OpenCV 編號：裝了 OBS 之後編號會亂，曾經開到 OBS 自己（自己拍自己）。
-- 自動依序試 MacBook 內建 → iPhone → 其他，挑第一台**真的有出畫面**的。
-  MacBook 螢幕蓋著（接外接螢幕）時內建鏡頭沒畫面，會自動改用 iPhone 接續互通相機。
-- 指定：`--camera-name iPhone`；清單：`--list-cameras`
+## What it does
 
-## 調整
-- `--fx manga`（預設）：墨線描邊＋氣的刺線 → 集中線 → 速度線收縮 → 白縫＋「シュン！」（`fx_manga.py`）
-- `--fx goku`：金色光暈 → 殘影色散 → 光柱＋衝擊波＋火花（`fx.py`，`--glow gold|blue`）
-- `--fx classic`：第一版（速度線＋光柱）
-- 特效位置在動畫開始時鎖定在人物身上，不會跟著遮罩跑掉
-- 預覽特效：錄一段自己做手勢的影片，再用同角度拍一張沒人的背景照，跑 `./run.sh --video-file 影片 --bg 背景照 --no-virtual`（沒給 `--bg` 會沿用或覆寫鏡頭用的 `background.png`）
-- `--hold 1.0`：手勢要撐更久才觸發（預設 0.8 秒；誤觸就調高）
-- `--radius 1.2`：指尖離眉心可以更遠
-- `--stats`：每 3 秒印輸出 FPS（正常約 30）
+1. Put your **index and middle fingers together on your forehead, between the eyebrows**, and hold for 0.8 s.
+2. Ink keylines, ki spikes and focus lines burst out, a white slit snaps shut — **シュン！** — and you're gone. Your call only sees the empty room.
+3. Do it again to teleport back.
 
-## 注意
-- 背景是靜態照片：電腦／鏡頭不能移動，光線變了要按 `b` 重拍（消失瞬間會自動做曝光校正）。
-- Meet 自己的預覽是鏡像的，別人看到的是正的。
-- OBS 本身不用開；`./run.sh` 會關掉它以免搶虛擬鏡頭。
-- 首次設定（已完成）：系統設定 → 一般 → 登入項目與延伸功能 → 相機延伸功能 → OBS Virtual Camera 打開。
-- 重建環境：`uv venv -p 3.12 .venv && uv pip install -p .venv/bin/python -r requirements.txt`
+It runs entirely on your Mac: the camera feed goes through MediaPipe and OpenCV locally and comes out as **OBS Virtual Camera**. No accounts, no network calls.
 
-## 測試
-- `.venv/bin/python tests/test_reel.py <原片.mp4>`：手勢偵測應剛好觸發 2 次
-- `./tests/e2e_vcam.sh`：主程式 → OBS Virtual Camera → 讀回，觸發消失後必須讀到綠色測試背景
-- `./tests/e2e_gesture.sh <原片.mp4>`：原片當鏡頭，由**真的手勢偵測**觸發消失，讀回必須是背景圖
-- 測試用參數：`--video-file 影片 --crop x,y,w,h --bg 背景圖`（影片會循環播放）
+> The idea comes from the Goku mode of [Nicovic17/vanish_webcam](https://github.com/Nicovic17/vanish_webcam). This project rebuilds it as a native macOS app with its own manga effect, onboarding and preview.
 
-## 已知坑（都已處理）
-- 上次沒收乾淨的虛擬鏡頭子程序會跟新的搶 OBS Virtual Camera → Meet 沒畫面。啟動時會自動清掉（🧹）。
+## Features
+
+- **Gesture trigger** — hand + face landmarks, so it only fires when your fingertips are at your brow, not when you scratch your head. Hold time and radius are tunable.
+- **Three effects** — `manga` (default: ink outline → ki spikes → focus lines → speed lines → white slit + 「シュン！」), `goku` (golden aura, afterimage, light pillar, shockwave; gold or blue), and `classic`.
+- **Menu-bar app** — start/stop, vanish/appear, retake background, pick camera and effect, launch at login (standby only, never opens the camera on its own).
+- **Global hotkeys** — `⌃⌥⌘T` vanish/appear, `⌃⌥⌘M` opens the menu at your cursor (for crowded menu bars that hide the icon).
+- **3-step onboarding** — allow camera → capture the empty room → try the gesture and watch yourself vanish, in about a minute.
+- **Native preview window** — live frame, state and a "charge" bar that fills while you hold the gesture.
+- **Picks a working camera** — opens cameras by name, prefers the built-in camera, falls back to an iPhone via Continuity Camera when the lid is closed.
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%" align="center"><img src="docs/images/onboarding.png" alt="Onboarding, step 1 of 3"><br><sub>First-run onboarding (step 1 of 3)</sub></td>
+    <td width="50%" align="center"><img src="docs/images/menu.png" alt="Menu-bar menu"><br><sub>Menu-bar menu</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/images/hud-live.png" alt="Status HUD"><br><sub>Status HUD on launch</sub></td>
+    <td align="center">
+      <img src="docs/images/menubar-states-light.png#gh-light-mode-only" alt="Menu-bar icon states">
+      <img src="docs/images/menubar-states-dark.png#gh-dark-mode-only" alt="Menu-bar icon states">
+      <br><sub>Menu-bar icon: standby · live (with countdown) · vanished · error</sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center"><img src="docs/images/app-icon-sizes.png" alt="App icon from 16 px to 512 px" width="640"><br><sub>App icon, 16 px → 512 px. Same visual language as the vanish effect.</sub></p>
+
+> The UI is currently in Traditional Chinese. An English localization is one of the most wanted contributions — see [Contributing](#contributing).
+
+## Requirements
+
+- macOS 26 or later (Apple Silicon recommended)
+- [OBS Studio](https://obsproject.com/) installed, with its camera extension turned on: **System Settings → General → Login Items & Extensions → Camera Extensions → OBS Virtual Camera**. OBS itself doesn't need to be running.
+- Xcode Command Line Tools (`swiftc`) and [uv](https://docs.astral.sh/uv/) to build from source
+
+## Install (build from source)
+
+```bash
+git clone https://github.com/k5953837/instant-transmission.git
+cd instant-transmission
+uv venv -p 3.12 .venv && uv pip install -p .venv/bin/python -r requirements.txt
+scripts/build_app.sh        # freezes the engine, builds the Swift shell, signs ad-hoc, installs to /Applications
+```
+
+Then open **瞬間移動** (Instant Transmission) from Spotlight. The first launch walks you through camera access, capturing your background and a test vanish.
+
+In your video call, pick **OBS Virtual Camera** as the camera and turn off the call's own background or framing effects.
+
+## Command-line mode
+
+The engine also runs on its own with an OpenCV preview window:
+
+```bash
+./run.sh --new-bg           # 5-second countdown: step out of frame to capture the empty room
+./run.sh                    # reuse the saved background
+```
+
+| Flag | What it does |
+|---|---|
+| `--fx manga\|goku\|classic` | Pick the effect (`--glow gold\|blue` for `goku`) |
+| `--hold 1.0` | Seconds the gesture must be held (default 0.8) |
+| `--radius 1.2` | How far the fingertips may be from the brow, in eye-distances (default 0.9) |
+| `--camera-name iPhone` | Open a camera by part of its name; `--list-cameras` lists them |
+| `--video-file clip.mp4 --bg room.png --no-virtual` | Preview the effect on a recording without touching the virtual camera |
+| `--stats` | Print output FPS every 3 s |
+
+Preview-window keys: `v` toggle · `b` retake background · `d` debug overlay · `q` quit. You can also trigger it with `kill -USR1 <pid>`.
+
+## How it works
+
+```mermaid
+flowchart LR
+    cam["Camera<br/>(built-in / iPhone)"] --> engine
+    subgraph engine["Python engine (PyInstaller)"]
+        lm["MediaPipe<br/>hand + face landmarks"] --> gest["Gesture detector<br/>fingertips at brow, held"]
+        seg["MediaPipe<br/>selfie segmentation"] --> fx["Effect + composite<br/>person ↔ saved background"]
+        gest --> fx
+    end
+    fx --> vcam["OBS Virtual Camera"] --> call["Google Meet / Zoom / …"]
+    shell["Swift menu-bar shell<br/>menu · hotkeys · HUD · onboarding · preview"] <-->|"commands + events over stdin/stdout<br/>preview frames over mmap"| engine
+```
+
+- **`app/`** — the Swift shell: menu, hotkeys, HUD, onboarding and preview window. It owns the camera permission and supervises the engine process.
+- **`instant_transmission.py`, `fx_manga.py`, `fx.py`** — the engine: capture, gesture detection, segmentation, effects and virtual-camera output.
+- **[`docs/PROTOCOL.md`](docs/PROTOCOL.md)** — the shell ↔ engine contract: commands, events, error codes and the shared-memory preview format.
+- **`assets/logo/`** — the logo, app icon and menu-bar glyphs, all generated from one SVG master.
+
+## Contributing
+
+PRs are welcome, big or small. Start with **[CONTRIBUTING.md](CONTRIBUTING.md)** for setup, tests and the PR checklist.
+
+Good places to start:
+
+- 🌐 **English localization** of the menu, HUD and onboarding (currently Traditional Chinese)
+- 🎬 **A demo GIF** of the vanish effect for this README (record yourself with `--video-file … --no-virtual`)
+- ✨ **New effects** — `fx_manga.py` and `fx.py` show the shape an effect takes
+- 🖐️ **Configurable gesture and hotkeys** from the menu
+- 📦 **Easier install** — a signed release or a Homebrew cask
+- 🪟 **Windows / Linux** port of the engine
+
+Found a bug or have an idea? [Open an issue](https://github.com/k5953837/instant-transmission/issues/new/choose).
+
+## Credits
+
+- Inspired by [Nicovic17/vanish_webcam](https://github.com/Nicovic17/vanish_webcam)
+- [MediaPipe](https://developers.google.com/mediapipe) models (Apache-2.0) for hands, face and segmentation
+- [OBS Studio](https://obsproject.com/) virtual camera via [pyvirtualcam](https://github.com/letmaik/pyvirtualcam)
+
+## License
+
+[MIT](LICENSE) © k5953837
+
+---
+
+<p align="center">
+  Built by <a href="https://github.com/k5953837">@k5953837</a>.<br>
+  If it made your next meeting a little more fun, a ⭐ helps others find it.
+</p>
